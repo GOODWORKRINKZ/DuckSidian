@@ -21,7 +21,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import random
 import re
 import uuid
@@ -55,7 +54,7 @@ from ..media_parser import (
     extract_text_from_file,
     transcribe_video,
 )
-from ..media_refs import missing_note, split_voice_block, strip_images_block
+from ..media_refs import split_voice_block, strip_images_block
 from ..forwards import Bundler, bundle_text, forward_header as _forward_header  # noqa: F401  (тесты импортируют _forward_header отсюда)
 from ..orchestrator import Orchestrator, strip_footers
 from ..skills import load_skills, match_command
@@ -84,7 +83,7 @@ from .admin_shared import (
     is_admin,
     is_private_allowed,
 )
-from .commands import REACT_ERROR, REACT_QUEUED, _download_ask_media, _image_refs, _react, _reply_html
+from .commands import REACT_ERROR, REACT_QUEUED, _download_ask_media, _react, _reply_html, _send_attachments
 from .listener import _download_media, handle_answer_callback, question_id_from_reply
 from .shared_live import (
     LiveNotice,
@@ -104,8 +103,6 @@ router.callback_query.filter(F.message.chat.type == "private")
 
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 _VID_EXTS = {".mp4", ".mov", ".avi", ".mkv"}
-_GIF_EXTS = {".gif"}
-_TG_MAX_BYTES = 50 * 1024 * 1024
 _TTS_REPLY_MAX_CHARS = 1500
 
 HELP_TEXT = (
@@ -488,26 +485,8 @@ def _strip_images_block(answer: str) -> tuple[str, bool]:
     return strip_images_block(answer)
 
 
-async def _attach_media(msg: Message, answer: str, wiki_root) -> None:
-    """Прикрепить файлы из блока IMAGES: ответа агента. Каждый путь проверяется в
-    vault текущего пространства; отсутствующие не шлём и называем одной строкой."""
-    try:
-        paths, missing = _image_refs(answer or "", wiki_root, max_n=5)
-        if missing:
-            log.warning("private: IMAGES paths not in vault %s: %s", wiki_root, missing)
-            await msg.answer(missing_note(missing))
-        paths = [p for p in paths if os.path.getsize(p) <= _TG_MAX_BYTES]
-        for p in paths:
-            ext = "." + p.lower().rsplit(".", 1)[-1]
-            f = FSInputFile(p)
-            if ext in _VID_EXTS:
-                await msg.answer_video(f)
-            elif ext in _GIF_EXTS:
-                await msg.answer_animation(f)
-            else:
-                await msg.answer_photo(f)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("private: attach media failed: %s", exc)
+async def _attach_media(msg: Message, answer: str, wiki_root: Path) -> None:
+    await _send_attachments(msg, answer, wiki_root, album=False)
 
 
 def _share_keyboard(token: str) -> InlineKeyboardMarkup | None:

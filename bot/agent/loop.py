@@ -8,7 +8,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..media_refs import find_voice_marker, has_images_block, mentioned_media, resolve_in_vault
+from ..media_refs import (
+    DOCUMENT_EXTS,
+    find_voice_marker,
+    has_images_block,
+    mentioned_media,
+    parse_images_block,
+    resolve_in_vault,
+)
 from .deepseek import LLMClient, ModerationRejected, extract_usage, is_moderation_error
 from .tools import TOOL_SCHEMAS, ToolExecutor
 
@@ -125,6 +132,10 @@ def prefer_body(body: str, summary: str) -> bool:
     """Текст рядом с finish() — настоящий ответ, а summary — заглушка/описание?"""
     body = (body or '').strip()
     summary = (summary or '').strip()
+    if has_images_block(summary) and not has_images_block(body):
+        return False
+    if has_images_block(body) and not has_images_block(summary):
+        return True
     if len(body) < 80:
         return False
     if not summary:
@@ -181,7 +192,13 @@ UNCONFIRMED_MEDIA_NOTE = "⚠️ картинку не скачал и не см
 
 def claims_media(text: str) -> bool:
     """Текст ответа утверждает, что картинка получена/просмотрена/прикреплена."""
-    return bool(text) and (has_images_block(text) or bool(_MEDIA_CLAIM_RE.search(text)))
+    if _MEDIA_CLAIM_RE.search(text or ""):
+        return True
+    if not has_images_block(text):
+        return False
+    # Блок только с документами проверяет отправитель вложений.
+    paths = parse_images_block(text)
+    return not paths or any(Path(path).suffix.lower() not in DOCUMENT_EXTS for path in paths)
 
 
 def _ctx_chars(messages: list[dict[str, Any]]) -> int:

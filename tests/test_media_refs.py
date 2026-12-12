@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from bot.handlers.commands import _extract_image_refs, _image_refs
+from bot.handlers.commands import _extract_image_refs, _image_refs, _send_attachments
 from bot.handlers.private import _attach_media, _strip_images_block
 from bot.media_ai import _md_for_tts
 from bot.media_refs import missing_note, parse_images_block, strip_images_block
@@ -46,6 +46,7 @@ def test_path_variants() -> None:
         "raw/assets/2026-10-15/web_d.gif",
         "raw/assets/2026-10-15/фото робота.jpg",
         "raw/assets/2026-10-15/video.mp4",
+        "raw/assets/2026-10-15/doc.pdf",
     ]
 
 
@@ -96,6 +97,76 @@ class _Msg:
 
     async def answer_animation(self, f, **_kw) -> None:
         self.sent.append(("gif", f.path))
+
+    async def answer_document(self, f, **_kw) -> None:
+        self.sent.append(("document", f.path))
+
+    async def answer_media_group(self, media, **_kw) -> None:
+        self.sent.append(("album", [item.media.path for item in media]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", [_send_attachments, _attach_media])
+async def test_two_pdfs_are_documents_only_from_explicit_block(tmp_path: Path, send) -> None:
+    first = _touch(tmp_path, "raw/assets/a.pdf")
+    second = _touch(tmp_path, "raw/assets/Второй файл.PDF")
+    msg = _Msg()
+    await send(msg, "См. raw/assets/a.pdf", tmp_path)
+    assert not msg.sent
+    await send(msg, "Файлы\nIMAGES:\nraw/assets/a.pdf\n`raw/assets/Второй файл.PDF`\nraw/assets/a.pdf", tmp_path)
+    assert msg.sent == [("document", first.resolve()), ("document", second.resolve())]
+
+
+@pytest.mark.asyncio
+async def test_pdf_separate_from_album_and_gif(tmp_path: Path) -> None:
+    photo, video, doc, gif = [_touch(tmp_path, name) for name in ("a.png", "b.mp4", "c.pdf", "d.gif")]
+    msg = _Msg()
+    await _send_attachments(msg, "IMAGES:\na.png\nb.mp4\nc.pdf\nd.gif", tmp_path)
+    assert msg.sent == [("album", [photo, video]), ("document", doc), ("gif", gif)]
+
+
+@pytest.mark.asyncio
+async def test_pdf_failure_is_visible_and_other_files_still_sent(tmp_path: Path, monkeypatch) -> None:
+    from bot.handlers import commands
+
+    class RejectFirst(_Msg):
+        async def answer_document(self, f, **kw):
+            if Path(f.path).name == "a.pdf":
+                raise RuntimeError("rejected")
+            await super().answer_document(f, **kw)
+
+    monkeypatch.setattr(commands, "_TG_MAX_BYTES", 4)
+    _touch(tmp_path, "a.pdf")
+    _touch(tmp_path, "large.pdf").write_bytes(b"12345")
+    _touch(tmp_path.parent, "outside.pdf")
+    good = _touch(tmp_path, "good.pdf")
+    msg = RejectFirst()
+    await _send_attachments(msg, "IMAGES:\na.pdf\n../outside.pdf\nlarge.pdf\ngood.pdf", tmp_path)
+    assert [kind for kind, _ in msg.sent] == ["text", "text", "text", "document"]
+    assert "outside.pdf" in msg.sent[0][1]
+    assert "large.pdf" in msg.sent[1][1]
+    assert "a.pdf" in msg.sent[2][1]
+    assert msg.sent[3][1] == good
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retries_only_second_document(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.methods import SendDocument
+
+    class FloodOnce(_Msg):
+        async def answer_document(self, f, **kw):
+            await super().answer_document(f, **kw)
+            if len(self.sent) == 2:
+                raise TelegramRetryAfter(method=SendDocument(chat_id=1, document=f),
+                                         message="flood", retry_after=1)
+
+    monkeypatch.setattr("bot.handlers.commands.asyncio.sleep", AsyncMock())
+    first, second = _touch(tmp_path, "a.pdf"), _touch(tmp_path, "b.pdf")
+    msg = FloodOnce()
+    await _send_attachments(msg, "IMAGES:\na.pdf\nb.pdf", tmp_path)
+    assert [path for _, path in msg.sent] == [first, second, second]
 
 
 @pytest.mark.asyncio

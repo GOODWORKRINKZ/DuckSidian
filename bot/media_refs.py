@@ -18,8 +18,18 @@ IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 VID_EXTS = {".mp4", ".mov", ".avi", ".mkv"}
 GIF_EXTS = {".gif"}
 MEDIA_EXTS = IMG_EXTS | VID_EXTS | GIF_EXTS
+DOCUMENT_EXTS = {".pdf"}
 
-_EXT_ALT = "|".join(sorted((e[1:] for e in MEDIA_EXTS), key=len, reverse=True))
+_PDF_SEND_VERB = (
+    r"(?<!не )\b(?:отправил[аи]?|отправляю|прикрепил[аи]?|прикрепляю|прислал[аи]?|"
+    r"прикладываю|приложил[аи]?|высылаю|присылаю|прикреплен[аы]?|отправлен[аы]?)\b"
+)
+_PDF_SEND_RE = re.compile(
+    rf"{_PDF_SEND_VERB}[^.!?\n]{{0,35}}\bpdf\b|\bpdf\b[^.!?\n]{{0,35}}{_PDF_SEND_VERB}",
+    re.IGNORECASE,
+)
+
+_EXT_ALT = "|".join(sorted((e[1:] for e in MEDIA_EXTS | DOCUMENT_EXTS), key=len, reverse=True))
 # Путь медиафайла внутри vault: без пробелов/скобок/кавычек, с медиа-расширением.
 _PATH_RE = re.compile(
     rf"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]+\.(?:{_EXT_ALT}))(?![\w])",
@@ -118,7 +128,7 @@ def parse_images_block(answer: str) -> list[str]:
         elif pm := _PATH_RE.search(line):
             rel = pm.group(1)
         else:
-            if re.fullmatch(r"\S+\.\w{2,5}", line):   # путь к не-медиа (pdf, …) — пропускаем
+            if re.fullmatch(r"\S+\.\w{2,5}", line):   # неподдерживаемый тип файла
                 continue
             break
         rel = rel[2:] if rel.startswith("./") else rel
@@ -138,6 +148,20 @@ def resolve_in_vault(rel: str, root: Path) -> Path | None:
     return target if target.is_file() else None
 
 
+def pdf_delivery_check(answer: str) -> str | None:
+    """Попросить модель исправить обещание отправки PDF без блока вложений."""
+    display, _ = strip_images_block(answer)
+    if not _PDF_SEND_RE.search(display):
+        return None
+    if any(path.lower().endswith(".pdf") for path in parse_images_block(answer)):
+        return None
+    return (
+        "Ты обещаешь отправить PDF, но в блоке IMAGES нет пути к PDF. "
+        "Проверь файлы и добавь в конце ответа IMAGES: и пути на отдельных строках. "
+        "Если файла нет, скажи об этом. Не утверждай, что документы уже отправлены."
+    )
+
+
 def split_existing(rels: list[str], root: Path) -> tuple[list[Path], list[str]]:
     """(существующие файлы, пути, которых в vault нет)."""
     found: list[Path] = []
@@ -152,10 +176,10 @@ def split_existing(rels: list[str], root: Path) -> tuple[list[Path], list[str]]:
 
 
 def mentioned_media(answer: str) -> list[str]:
-    """Все медиапути ответа: из блока IMAGES и упоминания raw/assets/… в тексте."""
-    rels = parse_images_block(answer)
+    """Пути для проверки утверждений о картинках. PDF не подтверждает наличие фото."""
+    rels = [rel for rel in parse_images_block(answer) if Path(rel).suffix.lower() in MEDIA_EXTS]
     for m in _ASSET_RE.finditer(answer or ""):
-        if m.group(0) not in rels:
+        if Path(m.group(0)).suffix.lower() in MEDIA_EXTS and m.group(0) not in rels:
             rels.append(m.group(0))
     return rels
 

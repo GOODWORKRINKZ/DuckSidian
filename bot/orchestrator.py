@@ -46,7 +46,7 @@ from .skills import catalog, load_skills
 from .config import ChatConfig, settings
 from .db import DB
 from .git_sync import commit_and_push
-from .media_refs import find_images_marker, find_tail_marker, strip_images_block
+from .media_refs import find_images_marker, find_tail_marker, pdf_delivery_check, strip_images_block
 from .forwards import AUTHOR_NUDGE, asks_for_author, forward_hint, is_forward
 from .personal import PersonalSpace, is_user_cfg, share_artifact, share_workspace
 from .tg_format import md_to_tg_html, split_tg_chunks
@@ -100,6 +100,12 @@ def add_footer(answer: str, footer: str) -> str:
     if not m:
         return f"{answer.rstrip()}\n\n{footer}"
     return f"{answer[:m.start()].rstrip()}\n\n{footer}\n\n{answer[m.start():].lstrip()}"
+
+
+def _check_pdf_attachment(answer: str) -> str:
+    if pdf_delivery_check(answer):
+        return "⚠️ PDF не отправлен. В ответе нет вложения.\n\n" + answer
+    return answer
 
 
 def mark_unconfirmed_media(answer: str) -> str:
@@ -552,10 +558,11 @@ class Orchestrator:
             f"{fwd_block}"
             f"СООБЩЕНИЕ ПОЛЬЗОВАТЕЛЯ:\n{text.strip()}{media_block}"
         )
-        answer_check = None
-        if forwarded:
-            def answer_check(ans: str) -> str | None:
-                return AUTHOR_NUDGE if asks_for_author(ans) else None
+        def answer_check(ans: str) -> str | None:
+            if forwarded and asks_for_author(ans):
+                return AUTHOR_NUDGE
+            return pdf_delivery_check(ans)
+
         run = await run_agent(
             client=self.client,
             executor=executor,
@@ -603,7 +610,7 @@ class Orchestrator:
             answer = mark_unconfirmed_write(answer)
         else:
             answer = add_footer(answer, writes_footer(run.writes))
-        return answer
+        return _check_pdf_attachment(answer)
 
     @staticmethod
     def _project_instruction(space: Any, slug: str, cap: int = INSTRUCTION_CAP) -> str:
@@ -1254,9 +1261,10 @@ class Orchestrator:
             system_prompt=QUERY_SYSTEM,
             user_prompt=user_prompt,
             max_steps=50,
+            answer_check=pdf_delivery_check,
         )
         self._record_run("query", run)
-        return run.summary or "Не нашёл ответа."
+        return _check_pdf_attachment(run.summary or "Не нашёл ответа.")
 
     async def revise_query(
         self,

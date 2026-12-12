@@ -1,14 +1,15 @@
 """Команды бота: /ask /ingest /lint /summary /note /search /log /pause /resume /help /chats."""
 from __future__ import annotations
 
+import asyncio
 import logging
-import os
 import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     CallbackQuery,
@@ -24,6 +25,7 @@ from aiogram.types import (
 from ..config import ChatConfig, settings
 from ..db import DB
 from ..media_refs import (
+    DOCUMENT_EXTS,
     GIF_EXTS,
     IMG_EXTS,
     MEDIA_EXTS,
@@ -151,13 +153,6 @@ def _slugify_query(text: str, max_len: int = 40) -> str:
     return s
 
 
-# Расширения, которые Telegram умеет показывать как фото/видео/анимация.
-_IMG_EXTS = IMG_EXTS
-_VID_EXTS = VID_EXTS
-_GIF_EXTS = GIF_EXTS
-_MEDIA_EXTS = MEDIA_EXTS
-
-
 def _image_refs(answer: str, wiki_root, max_n: int = 10) -> tuple[list[str], list[str]]:
     """Медиафайлы из финального блока IMAGES: ответа агента → (найденные абсолютные
     пути, пути из блока, которых нет в vault).
@@ -181,6 +176,87 @@ def _image_refs(answer: str, wiki_root, max_n: int = 10) -> tuple[list[str], lis
 def _extract_image_refs(answer: str, wiki_root, max_n: int = 10) -> list:
     """Существующие медиафайлы из блока IMAGES: (см. _image_refs)."""
     return _image_refs(answer, wiki_root, max_n)[0]
+
+
+_TG_MAX_BYTES = 50 * 1024 * 1024
+
+
+async def _send_batch(msg: Message, paths: list[Path]) -> None:
+    """Один запрос Telegram. В альбом попадают только фото и видео."""
+    if len(paths) > 1:
+        media = [
+            InputMediaVideo(media=FSInputFile(path)) if path.suffix.lower() in VID_EXTS
+            else InputMediaPhoto(media=FSInputFile(path))
+            for path in paths
+        ]
+        await msg.answer_media_group(media)
+        return
+    path = paths[0]
+    ext = path.suffix.lower()
+    file = FSInputFile(path)
+    if ext in DOCUMENT_EXTS:
+        await msg.answer_document(file)
+    elif ext in VID_EXTS:
+        await msg.answer_video(file)
+    elif ext in GIF_EXTS:
+        await msg.answer_animation(file)
+    else:
+        await msg.answer_photo(file)
+
+
+async def _send_attachments(msg: Message, answer: str, wiki_root: Path, *, album: bool = True) -> None:
+    """Проверить файлы в текущем vault и повторять только отклонённую отправку."""
+    rels = parse_images_block(answer)
+    if not rels:
+        return
+    found, missing = split_existing(rels, wiki_root)
+    limit = 10 if album else 5
+    notices = []
+    if missing:
+        notices.append(missing_note(missing))
+    if len(found) > limit:
+        notices.append(f"⚠️ Лимит вложений за ответ — {limit}. Пропущено файлов: {len(found) - limit}.")
+    batches: list[list[Path]] = []
+    visuals: list[Path] = []
+    for path in found[:limit]:
+        try:
+            if path.stat().st_size > _TG_MAX_BYTES:
+                notices.append(f"⚠️ Файл {path.name} превышает 50 МБ и не отправлен.")
+                continue
+        except OSError:
+            notices.append(f"⚠️ Не удалось прочитать файл {path.name}.")
+            continue
+        if album and path.suffix.lower() in IMG_EXTS | VID_EXTS:
+            if not visuals:
+                batches.append(visuals)
+            visuals.append(path)
+        else:
+            batches.append([path])
+
+    async def notify(text: str) -> None:
+        try:
+            await msg.answer(text)
+        except Exception as exc:
+            log.warning("attachment notice failed: %s", type(exc).__name__)
+
+    for notice in notices:
+        await notify(notice)
+    for batch in batches:
+        for attempt in range(3):
+            try:
+                await _send_batch(msg, batch)
+                log.info("attachments sent: type=%s count=%d", batch[0].suffix.lower(), len(batch))
+                break
+            except TelegramRetryAfter as exc:
+                if attempt < 2:
+                    await asyncio.sleep(exc.retry_after + 1)
+                    continue
+                log.warning("attachment flood limit after 3 attempts")
+            except Exception as exc:
+                log.warning("attachment send failed: %s", type(exc).__name__)
+            names = ", ".join(path.name for path in batch)
+            await notify(f"⚠️ Telegram не подтвердил отправку: {names}.")
+            break
 
 
 def _is_admin(user_id: int | None) -> bool:
@@ -228,7 +304,7 @@ async def _download_ask_media(bot: Bot, source_msg: Message, wiki: Wiki) -> list
         doc = source_msg.document
         fn = doc.file_name or ""
         ext = ("." + fn.lower().rsplit(".", 1)[-1]) if "." in fn else ""
-        if ext in _MEDIA_EXTS:
+        if ext in MEDIA_EXTS:
             candidates.append((doc.file_id, fn or f"ask_doc_{mid}{ext}"))
 
     results: list[str] = []
@@ -257,7 +333,6 @@ async def _reply_html(msg: Message, markdown_text: str) -> list[int]:
     Если всё равно не отправилось — логируем весь текст (чтобы не терять
     результат долгих агентных прогонов).
     """
-    import asyncio
     from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 
     html_text = md_to_tg_html(markdown_text or "(пусто)", tg_chat_id=msg.chat.id)
@@ -424,59 +499,10 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
         await _react(bot, msg, "👀")
         await msg.chat.do("typing")
         try:
-            answer = await orch.query(q)
-            # Отрезаем технический блок IMAGES: — пользователю он не нужен
-            # (картинки прикрепим отдельно через _image_refs).
+            answer = await orch.query(q, chat_cfg=_chat_for_msg(msg))
             display, _ = strip_images_block(answer or "")
-            await _reply_html(msg, display or "(пусто)")
-            # Прикрепить картинки из ответа (если агент сослался на raw/assets/*.jpg|png|...)
-            try:
-                import asyncio
-                from aiogram.exceptions import TelegramRetryAfter
-                _TG_MAX_BYTES = 50 * 1024 * 1024  # Telegram Bot API limit for video upload
-                chat_wiki = _wiki_for_msg(msg)
-                img_paths, missing = _image_refs(answer or "", chat_wiki.root)
-                if missing:
-                    log.warning("ask: IMAGES paths not in vault: %s", missing)
-                    await msg.answer(missing_note(missing))
-                # Фильтруем файлы > 50 МБ (Telegram не принимает)
-                oversized = [p for p in img_paths if os.path.getsize(p) > _TG_MAX_BYTES]
-                img_paths = [p for p in img_paths if os.path.getsize(p) <= _TG_MAX_BYTES]
-                if oversized:
-                    log.warning("ask: skipping %d oversized files: %s", len(oversized), oversized)
-                log.info("ask: image_refs found=%d paths=%s", len(img_paths), img_paths)
-                if img_paths:
-                    def _ext(p: str) -> str:
-                        return "." + p.lower().rsplit(".", 1)[-1]
-                    def _make_media_item(p: str):
-                        f = FSInputFile(p)
-                        return InputMediaVideo(media=f) if _ext(p) in _VID_EXTS else InputMediaPhoto(media=f)
-
-                    gifs = [p for p in img_paths if _ext(p) in _GIF_EXTS]
-                    rest = [p for p in img_paths if _ext(p) not in _GIF_EXTS]
-
-                    for _attempt in range(3):
-                        try:
-                            if rest:
-                                if len(rest) == 1:
-                                    p = rest[0]
-                                    if _ext(p) in _VID_EXTS:
-                                        await msg.answer_video(FSInputFile(p))
-                                    else:
-                                        await msg.answer_photo(FSInputFile(p))
-                                else:
-                                    media = [_make_media_item(p) for p in rest[:10]]
-                                    await msg.answer_media_group(media)
-                            for gif in gifs:
-                                await msg.answer_animation(FSInputFile(gif))
-                            log.info("ask: media sent ok (%d files, %d gifs)", len(rest), len(gifs))
-                            break
-                        except TelegramRetryAfter as exc:
-                            wait = exc.retry_after + 1
-                            log.warning("ask: attach media flood control, waiting %ds (attempt %d/3)", wait, _attempt + 1)
-                            await asyncio.sleep(wait)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("ask: attach images failed: %s: %r", type(exc).__name__, exc)
+            await _reply_html(msg, display or "Вложения к запросу")
+            await _send_attachments(msg, answer, chat_wiki.root)
             # Кнопка "Сохранить" — кладём ответ в in-memory кэш под коротким id
             # и шлём отдельное сообщение с inline-клавиатурой. callback_data
             # ограничено 64 байтами, поэтому нельзя пихать туда сам текст.
@@ -549,46 +575,10 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
         await _react(bot, msg, "👀")
         await msg.chat.do("typing")
         try:
-            answer = await orch.query(q)
+            answer = await orch.query(q, chat_cfg=_chat_for_msg(msg))
             display, _ = strip_images_block(answer or "")
-            await _reply_html(msg, display or "(пусто)")
-
-            # Прикрепить картинки из ответа
-            try:
-                import asyncio
-                from aiogram.exceptions import TelegramRetryAfter
-                _TG_MAX_BYTES = 50 * 1024 * 1024
-                img_paths, missing = _image_refs(answer or "", chat_wiki.root)
-                if missing:
-                    log.warning("followup: IMAGES paths not in vault: %s", missing)
-                    await msg.answer(missing_note(missing))
-                img_paths = [p for p in img_paths if os.path.getsize(p) <= _TG_MAX_BYTES]
-                if img_paths:
-                    def _ext(p: str) -> str:
-                        return "." + p.lower().rsplit(".", 1)[-1]
-                    def _make_item(p: str):
-                        f = FSInputFile(p)
-                        return InputMediaVideo(media=f) if _ext(p) in _VID_EXTS else InputMediaPhoto(media=f)
-                    gifs = [p for p in img_paths if _ext(p) in _GIF_EXTS]
-                    rest = [p for p in img_paths if _ext(p) not in _GIF_EXTS]
-                    for _attempt in range(3):
-                        try:
-                            if rest:
-                                if len(rest) == 1:
-                                    p = rest[0]
-                                    if _ext(p) in _VID_EXTS:
-                                        await msg.answer_video(FSInputFile(p))
-                                    else:
-                                        await msg.answer_photo(FSInputFile(p))
-                                else:
-                                    await msg.answer_media_group([_make_item(p) for p in rest[:10]])
-                            for gif in gifs:
-                                await msg.answer_animation(FSInputFile(gif))
-                            break
-                        except TelegramRetryAfter as exc:
-                            await asyncio.sleep(exc.retry_after + 1)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("followup: attach images failed: %s: %r", type(exc).__name__, exc)
+            await _reply_html(msg, display or "Вложения к запросу")
+            await _send_attachments(msg, answer, chat_wiki.root)
 
             # Кнопки «Сохранить / Поправить»
             if answer:

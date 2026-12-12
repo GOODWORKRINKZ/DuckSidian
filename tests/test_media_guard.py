@@ -103,6 +103,35 @@ def test_media_tools_are_real() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pdf_is_not_an_image_claim(space: PersonalSpace) -> None:
+    answer = "Два документа.\nIMAGES:\na.pdf\nb.pdf"
+    run = await _run(space, _FakeClient([_text(answer)]))
+    assert run.summary == answer
+    assert not run.media_nudged and not run.unconfirmed_media
+
+
+@pytest.mark.asyncio
+async def test_query_retries_pdf_claim_without_attachment(space: PersonalSpace) -> None:
+    from bot.media_refs import pdf_delivery_check
+
+    answer = "Документы к запросу.\nIMAGES:\na.pdf\nb.pdf"
+    client = _FakeClient([_text("Отправил оба PDF."), _text(answer)])
+    run = await run_agent(client=client, executor=_executor(space), system_prompt="s",
+                          user_prompt="Пришли оба PDF", answer_check=pdf_delivery_check)
+    assert run.check_nudged and run.summary == answer
+    assert pdf_delivery_check("PDF не отправил, файл отсутствует.") is None
+    assert pdf_delivery_check("Прикрепляю PDF.\nIMAGES:\na.pdf") is None
+
+
+def test_finish_preserves_pdf_block() -> None:
+    from bot.agent.loop import prefer_body
+
+    block = "Документы\nIMAGES:\na.pdf\nb.pdf"
+    assert not prefer_body("Пояснение к документам. " * 12, block)
+    assert prefer_body(block, "Отправляю PDF.")
+
+
+@pytest.mark.asyncio
 async def test_fake_image_nudged_then_fetched(space: PersonalSpace, monkeypatch) -> None:
     async def fake_fetch(self, url: str) -> str:
         p = space.root / "raw/assets/2026-10-15/web_abc.jpg"
