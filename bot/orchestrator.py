@@ -47,7 +47,7 @@ from .skills import catalog, load_skills
 from .config import ChatConfig, LLMProvider, settings
 from .db import DB
 from .git_sync import commit_and_push
-from .media_refs import find_images_marker, find_tail_marker, pdf_delivery_check, strip_images_block
+from .media_refs import find_images_marker, find_tail_marker, pdf_delivery_check, split_voice_block, strip_images_block
 from .forwards import AUTHOR_NUDGE, asks_for_author, forward_hint, is_forward
 from .personal import PersonalSpace, is_user_cfg, share_artifact, share_workspace
 from .tg_format import md_to_tg_html, split_tg_chunks
@@ -102,6 +102,21 @@ def add_footer(answer: str, footer: str) -> str:
     if not m:
         return f"{answer.rstrip()}\n\n{footer}"
     return f"{answer[:m.start()].rstrip()}\n\n{footer}\n\n{answer[m.start():].lstrip()}"
+
+
+_WORD_LIMIT_RE = re.compile(r"не (?:больше|более|длиннее|дольше) (\d{1,3}) слов", re.I)
+
+
+def long_voice_check(answer: str, instruction: str) -> str | None:
+    """Владелец задал в инструкции предел («голосовое не больше 45 слов»), а озвучка длиннее. Модель
+    считает слова плохо и тянется за длиной прошлых ответов, поэтому считает код. Запас — десятая часть."""
+    limit = _WORD_LIMIT_RE.search(instruction or "")
+    words = len(re.findall(r"\w+(?:-\w+)*", split_voice_block(answer or "")[1] or ""))
+    if not limit or words <= int(limit[1]) * 1.1:
+        return None
+    return (f"[Служебная проверка бота — пользователь её не видит.] В блоке VOICE {words} слов, а предел в инструкции "
+            f"воркспейса — {limit[1]}. Этот вариант пользователю НЕ отправлен. Оставь одну самую сильную мысль, остальное "
+            "выбрось целиком, а не сжимай, и пришли ответ заново в том же формате. Не упоминай эту проверку.")
 
 
 def _check_pdf_attachment(answer: str) -> str:
@@ -548,6 +563,7 @@ class Orchestrator:
             )
         ws_block = ""
         pinned_block = ""
+        instruction = ""
         if workspace:
             slug = workspace.get("project_slug") or ""
             ws_block = (
@@ -608,7 +624,7 @@ class Orchestrator:
         def answer_check(ans: str) -> str | None:
             if forwarded and asks_for_author(ans):
                 return AUTHOR_NUDGE
-            return pdf_delivery_check(ans)
+            return pdf_delivery_check(ans) or long_voice_check(ans, instruction)
 
         run = await run_agent(
             client=self.client,

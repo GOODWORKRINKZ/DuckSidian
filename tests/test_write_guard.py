@@ -178,6 +178,21 @@ async def test_personal_turn_recovered_after_nudge(space: PersonalSpace,
     assert any("recovered=True" in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_voice_longer_than_the_owner_asked_is_redone(space: PersonalSpace) -> None:
+    from bot.orchestrator import long_voice_check
+    rule = "- Длина голосового: не больше 8 слов, одна шутка."
+    page = f"# Шутки\n\n## Инструкция\n{rule}\n\n## Цель\nСмешить.\n"
+    space.wiki.write_file("wiki/projects/Шутки.md", page)
+    long, short = "VOICE:\n" + "очень длинная шутка " * 5, "VOICE:\nДенис, весна всё спишет."
+    client = _FakeClient([_text(long), _text(short)])
+    answer = await _orch(client).personal_turn(space, "репост", message_id=11, workspace={"name": "Шутки", "project_slug": "Шутки"})
+    assert answer == short and "15 слов" in client.calls[1][-1]["content"]
+    # Предела нет, озвучки нет или вышло чуть больше — не придираемся.
+    assert not long_voice_check(long, "- Шути смешно.") and not long_voice_check("слово " * 90, rule)
+    assert not long_voice_check("VOICE:\n" + "слово " * 49, "не длиннее 45 слов") and long_voice_check("VOICE:\n" + "слово " * 50, "не длиннее 45 слов")
+
+
 def test_strip_footers() -> None:
     from bot.orchestrator import strip_footers
     text = ("Записала: 21.10 · 70 ₽\n\n✍️ Изменено: `wiki/projects/Траты.md`\n\n"

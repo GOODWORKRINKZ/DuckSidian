@@ -58,7 +58,7 @@ from ..skills import load_skills, match_command
 from ..storage.agent import StockTurn
 from ..school import store as school_store
 from ..storage.store import Stock, scope_for
-from . import capture, menu, reader, school, spending, stock_flow, storage
+from . import capture, digest, menu, reader, school, spending, stock_flow, storage
 from .menu import (
     BTN_ADMIN,
     BTN_ART,
@@ -1471,6 +1471,13 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             return
         await reader.callback(cb, db)
 
+    @router.callback_query(F.data.startswith("dg:"))
+    async def cb_digest(cb: CallbackQuery) -> None:
+        if not await is_private_allowed(db, cb.from_user.id):
+            await cb.answer("Доступ закрыт", show_alert=True)
+            return
+        await digest.callback(cb, db, orch)
+
     @router.callback_query(F.data.startswith("ex:"))
     async def cb_spending(cb: CallbackQuery) -> None:
         if not await is_private_allowed(db, cb.from_user.id):
@@ -1732,6 +1739,12 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         if not space:
             return
         await _fresh_menu(msg, space.user_id, "Меню внизу 👇", force=True)
+
+    @router.message(Command("digest"))
+    async def cmd_digest(msg: Message) -> None:
+        space = await _guard(msg)
+        if space:
+            await digest.now(bot, db, orch, space.user_id, _thread_id(msg))
 
     @router.message(Command("model"))
     async def cmd_model(msg: Message, command: CommandObject) -> None:
@@ -2690,6 +2703,8 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             await cmd_projects(msg)
         elif op == "space":
             await cmd_space(msg)
+        elif op == "digest":
+            await cmd_digest(msg)
         elif op == "voice":
             space = await _guard(msg)
             if space:

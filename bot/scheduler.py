@@ -89,6 +89,14 @@ def build_scheduler(db: DB, orch: Orchestrator) -> AsyncIOScheduler:
     scheduler.add_job(stock_advice, "cron", day_of_week="sun", hour=11, minute=0,
                       id="stock_advice", replace_existing=True, coalesce=True)
 
+    async def notes_digest() -> None:
+        from .handlers.digest import weekly
+        if await db.get_state("paused", "0") != "1":
+            await weekly(db, orch)
+
+    scheduler.add_job(notes_digest, "cron", day_of_week="sun", hour=12, minute=0, id="notes_digest",
+                      replace_existing=True, coalesce=True, misfire_grace_time=6 * 3600)
+
     async def school_reminders() -> None:
         from .handlers.school import reminders
         if await db.get_state("paused", "0") != "1":
