@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Школа · Установка в Chrome</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;padding:28px 16px 40px;max-width:560px;background:#edf3f7;color:#123048;font:16px/1.5 system-ui,sans-serif}
+header{padding:10px 6px}
+small{font-size:13px;font-weight:650;color:#12695e;letter-spacing:.06em}
+h1{font-size:30px;line-height:1.15;margin:8px 0}
+h2{font-size:19px;margin:0}
+section{margin-top:14px;background:white;padding:20px;border-radius:20px}
+ol{padding-left:22px;margin-bottom:0}
+li+li{margin-top:12px}
+li::marker{font-weight:bold;color:#12695e}
+p{margin:10px 0}
+button,textarea{width:100%;border:0;border-radius:12px;padding:14px}
+button{color:white;background:#096558;font:bold 16px system-ui}
+textarea{background:#edf3f7;resize:vertical;font-size:16px}
+summary{cursor:pointer;color:#12695e;padding-top:10px}
+#status{font-size:14px;color:#096558}
+code{font-weight:600;overflow-wrap:anywhere}
+footer{padding:10px 6px;font-size:14px}
+</style>
+<header>
+<small>DUCKSIDIAN · ANDROID</small>
+<h1>Дневник в Chrome</h1>
+<p>Один файл для всех детей. Если Chrome не запускает закладку, в теме «Школа» запросите <code>/school apk</code> для Android или <code>/school chrome</code> для компьютера.</p>
+</header>
+<section>
+<h2>Один раз добавьте закладку</h2>
+<p>Это код для страницы «Моя школа». Используйте только свою копию от бота. Здесь вводить данные для входа не нужно.</p>
+<button id="copy">Скопировать адрес закладки</button>
+<div id="status" role="status"></div>
+<details id="manual"><summary>Выделить адрес вручную</summary>
+<p>Нажмите и удерживайте текст, выберите «Выделить всё» → «Копировать».</p>
+<textarea id="address" readonly rows="3" aria-label="Адрес закладки" spellcheck="false">{{bookmark}}</textarea>
+</details>
+<ol>
+<li>Откройте любую обычную страницу в Chrome. Нажмите ⋮ → ☆, затем «Изменить». Можно открыть ⋮ → «Закладки» → ⋮ рядом с новой закладкой → «Изменить».</li>
+<li>Введите название <b>УткаДЗ</b>. Замените весь URL скопированным адресом. Он начинается с <code>javascript:void</code>. Сохраните.</li>
+</ol>
+<details>
+<summary>Проверить сохранённый адрес</summary>
+<p>Скопируйте URL из редактора закладки «УткаДЗ» и вставьте ниже. Сравнение выполняется на устройстве. Вставленный текст не запускается.</p>
+<textarea id="check" rows="2" placeholder="Только URL закладки «УткаДЗ»" autocomplete="off" spellcheck="false"></textarea>
+<p id="result" role="status"></p>
+</details>
+</section>
+<section>
+<h2>Как получить свежий файл</h2>
+<ol>
+<li>Войдите на <b>www.gosuslugi.ru</b> в Chrome и откройте <b>Мою школу</b> в новой вкладке. Если есть выбор ребёнка, пока оставайтесь на этом экране.</li>
+<li>В адресной строке наберите <b>УткаДЗ</b> и нажмите на подсказку со звёздочкой. Закладка сама переключит профили через «Все дети». Пока идёт сбор, оставьте вкладку открытой и не трогайте дневник.</li>
+<li>Проверьте количество записей и нажмите <b>Скачать school.json</b>.</li>
+<li>В Telegram откройте тему <b>Школа</b> у бота. Отправьте файл из «Загрузок» без подписи и нажмите <b>Обновить дневник</b> в ответе бота.</li>
+</ol>
+</section>
+<footer>
+<p>Если в просмотрщике Telegram копирование недоступно, сохраните этот HTML в «Загрузки» и откройте его в Chrome. Если сайт запретил запуск закладки, оставьте защиту включённой и воспользуйтесь School.cmd на Windows.</p>
+<p>После использования удалите ненужные копии JSON из «Загрузок». Не пересылайте cookies, пароли и коды входа.</p>
+</footer>
+<script>
+const address = document.getElementById("address");
+document.getElementById("check").oninput = e => {
+    let s = e.target.value.trim();
+    try { s = decodeURIComponent(s); } catch {}
+    document.getElementById("result").textContent = !s ? "" : s === address.value
+        ? "Адрес совпадает. Если панель не появляется, воспользуйтесь /school apk."
+        : !s.startsWith("javascript:") ? "Нет начала javascript:. Проверьте поле URL закладки."
+        : address.value.startsWith(s) ? "Адрес обрезан. Скопируйте его ещё раз."
+        : "Адрес отличается. Скопируйте заново из этой версии инструкции.";
+};
+document.getElementById("copy").onclick = async () => {
+    let ok = false;
+    try {
+        await navigator.clipboard.writeText(address.value);
+        ok = true;
+    } catch {
+        document.getElementById("manual").open = true;
+        address.focus();
+        address.select();
+        address.setSelectionRange(0, address.value.length);
+        try { ok = document.execCommand("copy"); } catch {}
+    }
+    document.getElementById("status").textContent = ok
+        ? "Скопировано. Теперь измените URL новой закладки."
+        : "Скопируйте выделенный адрес вручную.";
+};
+</script>
+</html>

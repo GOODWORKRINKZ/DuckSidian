@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Школа · DuckSidian</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;width:338px;color:#15394a;font:15px/1.5 system-ui,sans-serif;background:#f3f7fa}
+header{background:#123348;color:white;padding:22px}
+header span{font-size:11px;font-weight:700;color:#9be2d0;letter-spacing:1.5px}
+h1{font-size:23px;margin:6px 0 0;letter-spacing:-.4px}
+main{padding:18px 22px}
+p{margin:0 0 16px}
+button{border:none;border-radius:12px;background:#006854;color:white;font:bold 15px system-ui;cursor:pointer;padding:13px;width:100%}
+button:disabled{opacity:.55}
+footer{padding:0 22px 18px;font-size:13px;color:#496675}
+code{font-weight:bold}
+</style>
+</head>
+<body>
+<header><span>DUCKSIDIAN · ШКОЛА</span><h1>Дневники всех детей</h1></header>
+<main>
+<p role="status" id="status">Проверяю вкладку…</p>
+<button type="button" disabled id="start">Собрать дневники</button>
+</main>
+<footer>Файл с именами, оценками, уроками и ДЗ останется у вас. Отправьте его в тему «Школа» без подписи и нажмите <b>Обновить дневник</b>.</footer>
+<script src="popup.js"></script>
+</body>
+</html>

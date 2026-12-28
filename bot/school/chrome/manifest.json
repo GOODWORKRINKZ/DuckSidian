@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "DuckSidian · Школа",
+  "description": "Собирает дневники всех детей в один локальный файл school.json по нажатию родителя.",
+  "version": "1.0.0",
+  "minimum_chrome_version": "95",
+  "permissions": ["activeTab", "scripting"],
+  "action": {
+    "default_title": "Школа · Выгрузить дневники",
+    "default_popup": "popup.html"
+  }
+}
