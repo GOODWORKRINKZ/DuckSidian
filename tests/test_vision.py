@@ -60,3 +60,21 @@ async def test_vision_think_only_answer_is_error():
 
     with pytest.raises(MediaAIError, match="finish=length"):
         await _client(handler).describe_image_b64("AAAA")
+
+
+async def test_vision_falls_back_when_the_limit_is_over(monkeypatch):
+    """Чек не должен ждать, пока у MiniMax снова появится лимит."""
+    monkeypatch.setattr(settings, "qwen_api_key", "qk")
+    monkeypatch.setattr(settings, "capture_vision_model", "qwen4-max")
+    asked = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        asked.append((body["model"], req.headers["Authorization"]))
+        if body["model"] == settings.minimax_vision_model:
+            return httpx.Response(429, json={"error": {"message": "usage limit reached"}})
+        assert "detail" not in body["messages"][0]["content"][1]["image_url"] and "thinking" not in body
+        return httpx.Response(200, json=_reply("Магнит, итог 262,97 ₽"))
+
+    assert await _client(handler).describe_image_b64("AAAA") == "Магнит, итог 262,97 ₽"
+    assert asked == [(settings.minimax_vision_model, "Bearer mmk"), ("qwen4-max", "Bearer qk")]

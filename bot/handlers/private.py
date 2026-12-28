@@ -18,7 +18,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import random
@@ -59,7 +58,7 @@ from ..skills import load_skills, match_command
 from ..storage.agent import StockTurn
 from ..school import store as school_store
 from ..storage.store import Stock, scope_for
-from . import capture, menu, school, stock_flow, storage
+from . import capture, menu, reader, school, spending, stock_flow, storage
 from .menu import (
     BTN_ADMIN,
     BTN_ART,
@@ -88,7 +87,6 @@ from ..personal import (
     slugify,
     stage_workspace_for_user,
 )
-from ..telegraph import TelegraphClient, page_title
 from ..tg_format import extract_tables, md_to_tg_html, render_table_png
 from .admin_shared import (
     format_model_list,
@@ -843,16 +841,9 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         dst = orch.personal_space(cb.from_user.id, cb.from_user.full_name)
         if action == "v":
             await cb.answer()
-            rows: list[list[InlineKeyboardButton]] = []
-            for page in manifest["pages"][:4]:
-                rel = page["staged"]
-                url = await _publish_page(dst, rel)
-                if url:
-                    rows.append([InlineKeyboardButton(text=f"📰 {Path(rel).stem[:28]}", url=url)])
-            if rows:
-                await cb.message.answer("Страницы (снимок):", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-            else:
-                await cb.message.answer("Не удалось опубликовать для просмотра — прими и смотри через /show.")
+            rows = [[reader.button(await reader.remember(db, dst, page["staged"]), Path(page["staged"]).stem)]
+                    for page in manifest["pages"][:8]]
+            await cb.message.answer("Страницы (снимок):", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
             return
         if action == "n":
             discard_staged_workspace(dst, token)
@@ -1416,52 +1407,18 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
                 return ""
         return _bot_user["name"]
 
-    async def _publish_page(space: PersonalSpace, rel: str) -> str | None:
-        """Опубликовать страницу vault в Telegraph со стабильным URL (кэш по mtime,
-        обновление через editPage). None — если Telegraph выключен/упал."""
-        if not settings.telegraph_enabled:
-            return None
-        abs_path = space.root / rel
-        if not abs_path.is_file() or abs_path.suffix.lower() != ".md":
-            return None
-        key = f"tgph_{hashlib.sha1(f'{space.cfg.name}:{rel}'.encode()).hexdigest()[:14]}"
-        mtime = int(abs_path.stat().st_mtime)
-        cached: dict = {}
-        try:
-            cached = json.loads(await db.get_state(key, "{}"))
-        except Exception:  # noqa: BLE001
-            cached = {}
-        if cached.get("url") and cached.get("mtime") == mtime:
-            return cached["url"]
-        try:
-            md = space.read_artifact(rel)
-            url, path = await TelegraphClient(db, author_name=space.display_name).publish_markdown_ex(
-                md, title=page_title(md, rel.rsplit("/", 1)[-1][:-3]), author=space.display_name,
-                existing_path=cached.get("path"),
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("telegraph publish %s failed: %s", rel, exc)
-            return None
-        await db.set_state(key, json.dumps({"url": url, "path": path, "mtime": mtime}))
-        return url
-
     _PATH_REF_RE = re.compile(r"`?((?:wiki|raw)/[^\s`'\"<>|)\]]+?\.md)`?(?:#[^\s`)\]]*)?")
     _WIKILINK_RE = re.compile(r"!?\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]*))?\]\]")
 
     async def _linkify_answer(space: PersonalSpace, text: str) -> tuple[str, list[tuple[str, str]]]:
         """Сделать упоминания страниц vault кликабельными (deep-link на бота) и собрать
-        список (rel, title) для кнопок «📰 открыть»."""
+        список (rel, title) для кнопок «📄 открыть»."""
         username = await _bot_username()
         refs: dict[str, str] = {}
 
         def _title_for(rel: str) -> str:
             name = rel.rsplit("/", 1)[-1]
             return name[:-3] if name.endswith(".md") else name
-
-        async def _token_for(rel: str) -> str:
-            tok = hashlib.sha1(f"{space.cfg.name}:{rel}".encode()).hexdigest()[:10]
-            await db.set_state(f"lnk_{tok}", f"{space.user_id}|{space.cfg.name}|{rel}")
-            return tok
 
         # 1) пути wiki/.. raw/..md
         out = text
@@ -1473,7 +1430,7 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             title = _title_for(resolved)
             refs.setdefault(resolved, title)
             if username:
-                tok = await _token_for(resolved)
+                tok = await reader.remember(db, space, resolved)
                 out = out.replace(m.group(0), f"[📄 {title}](https://t.me/{username}?start=lnk_{tok})", 1)
         # 2) [[wikilinks]]
         for m in list(_WIKILINK_RE.finditer(out)):
@@ -1486,42 +1443,16 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             title = alias or _title_for(resolved)
             refs.setdefault(resolved, title)
             if username:
-                tok = await _token_for(resolved)
+                tok = await reader.remember(db, space, resolved)
                 out = out.replace(m.group(0), f"[📄 {title}](https://t.me/{username}?start=lnk_{tok})", 1)
-        return out, list(refs.items())[:4]
-
-    async def _page_buttons(space: PersonalSpace, refs: list[tuple[str, str]]) -> list[list[InlineKeyboardButton]]:
-        """Кнопки открытия страниц: URL в Telegraph (один тап → читалка), иначе callback."""
-        rows: list[list[InlineKeyboardButton]] = []
-        for rel, title in refs[:4]:
-            url = await _publish_page(space, rel)
-            label = f"📰 {title[:28]}"
-            if url:
-                rows.append([InlineKeyboardButton(text=label, url=url)])
-            else:
-                token = uuid.uuid4().hex[:10]
-                _pending_view[token] = (space.user_id, rel)
-                _trim(_pending_view)
-                rows.append([InlineKeyboardButton(text=f"📄 {title[:28]}", callback_data=f"pshow:{token}")])
-        return rows
+        return out, list(refs.items())
 
     async def _show_artifact(msg: Message, space: PersonalSpace, rel: str) -> None:
-        """Показать артефакт: .md — превью + кнопки (статьёй / файлом), иначе файл."""
+        """Показать артефакт: .md — листаемой страницей в чате, иначе файл."""
         abs_path = space.root / rel
         ext = abs_path.suffix.lower()
         if ext == ".md":
-            text = space.read_artifact(rel)
-            preview = text if len(text) <= 3500 else text[:3500].rsplit("\n", 1)[0] + "\n\n_… (дальше — кнопками ниже)_"
-            await _reply_html(msg, f"`{rel}`\n\n{preview}")
-            url = await _publish_page(space, rel)
-            token = uuid.uuid4().hex[:10]
-            _pending_view[token] = (space.user_id, rel)
-            _trim(_pending_view)
-            row = []
-            if url:
-                row.append(InlineKeyboardButton(text="📰 Открыть статьёй", url=url))
-            row.append(InlineKeyboardButton(text="📄 .md файл", callback_data=f"pfile:{token}"))
-            await msg.answer("Как удобнее смотреть?", reply_markup=InlineKeyboardMarkup(inline_keyboard=[row]))
+            await reader.show(msg, db, space, rel)
             return
         try:
             if ext in _IMG_EXTS:
@@ -1533,15 +1464,23 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         except Exception as exc:  # noqa: BLE001
             await msg.reply(f"Не удалось отправить файл: {exc}")
 
-    @router.callback_query(F.data.startswith("pshow:"))
-    async def cb_show(cb: CallbackQuery) -> None:
-        token = (cb.data or "").split(":", 1)[1]
-        entry = _pending_view.get(token)
-        if not entry or not cb.from_user or cb.from_user.id != entry[0] or not cb.message:
-            await cb.answer("⌛ устарело")
+    @router.callback_query(F.data.startswith("rd:"))
+    async def cb_reader(cb: CallbackQuery) -> None:
+        if not await is_private_allowed(db, cb.from_user.id):
+            await cb.answer("Доступ закрыт", show_alert=True)
             return
-        await cb.answer()
-        await _show_artifact(cb.message, orch.personal_space(entry[0]), entry[1])
+        await reader.callback(cb, db)
+
+    @router.callback_query(F.data.startswith("ex:"))
+    async def cb_spending(cb: CallbackQuery) -> None:
+        if not await is_private_allowed(db, cb.from_user.id):
+            await cb.answer("Доступ закрыт", show_alert=True)
+            return
+        await spending.callback(cb, db, orch)
+
+    @router.callback_query(F.data.startswith(("pshow:", "pfile:", "ptg:")))
+    async def cb_old_page_button(cb: CallbackQuery) -> None:
+        await cb.answer("Кнопка от старой версии. Открой страницу через /list.", show_alert=True)
 
     async def _send_table_images(msg: Message, markdown: str) -> None:
         """Широкие markdown-таблицы (3+ колонок) дополнительно шлём картинкой:
@@ -1587,7 +1526,8 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             return True
         except MediaAIError as exc:
             log.warning("tts failed: %s", exc)
-            await msg.reply(f"⚠️ Не удалось озвучить: {_esc(str(exc))}", parse_mode="HTML")
+            reason = "у MiniMax закончился лимит. Текст выше." if "2056" in str(exc) else _esc(str(exc)[:200])
+            await msg.reply(f"🔇 Без голоса: {reason}", parse_mode="HTML")
         except Exception as exc:  # noqa: BLE001
             log.warning("tts send failed: %s", exc)
         finally:
@@ -1703,15 +1643,34 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         return history_messages(rows, bot_id=bot.id, skip=(msg.chat.id, msg.message_id),
                                 limit=n, label_authors=bool(shared_project_slug))
 
+    async def _answer_buttons(space: PersonalSpace, refs: list[tuple[str, str]], display: str, title_hint: str,
+                              own_page: str, extra: list[InlineKeyboardButton] | None) -> InlineKeyboardMarkup | None:
+        """Кнопки под самим ответом: открыть страницы, о которых он, и отправить его команде.
+        Свою страницу воркспейса и служебные файлы не предлагаем: они были бы под каждым ответом."""
+        pages = [(rel, title) for rel, title in refs
+                 if rel.startswith("wiki/") and rel != own_page and not Path(rel).name.startswith("_")][:4]
+        if not pages:
+            return InlineKeyboardMarkup(inline_keyboard=[extra]) if extra else None
+        buttons = [reader.button(await reader.remember(db, space, rel), title) for rel, title in pages]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        if len(display) >= 200 and not space.is_shared and settings.get_chats():
+            token = uuid.uuid4().hex[:10]
+            _pending_share[token] = (space.user_id, display, title_hint[:80])
+            _trim(_pending_share)
+            rows += _share_keyboard(token).inline_keyboard
+        return InlineKeyboardMarkup(inline_keyboard=rows + ([extra] if extra else []))
+
     async def _send_agent_answer(msg: Message, space: PersonalSpace, answer: str, *,
                                  title_hint: str, ws_name: str | None = None,
-                                 voice: bool = False) -> None:
+                                 voice: bool = False, own_page: str = "",
+                                 extra: list[InlineKeyboardButton] | None = None) -> None:
         answer, speech = split_voice_block(answer)
         display, has_images = _strip_images_block(answer)
         if not display and speech:
             display = speech   # агент дал только текст для озвучки — он же и текстовый ответ
         linked, refs = await _linkify_answer(space, display)
-        sent_ids = await _reply_html(msg, linked or "(пусто)")
+        sent_ids = await _reply_html(msg, linked or "(пусто)",
+                                     await _answer_buttons(space, refs, display, title_hint, own_page, extra))
         if has_images:
             await _attach_media(msg, answer, space.wiki.root)
         await _send_table_images(msg, display)
@@ -1722,25 +1681,6 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             await _send_voice(msg, space, speech, summarize=False)
         elif voice and display:
             await _send_voice(msg, space, display, summarize=True)
-        # Кнопки: открыть упомянутые страницы (Telegraph, один тап) + поделиться ответом.
-        rows: list[list[InlineKeyboardButton]] = []
-        if refs:
-            rows += await _page_buttons(space, refs)
-        share_kb = None
-        if len(display) >= 200 and settings.get_chats():
-            token = uuid.uuid4().hex[:10]
-            _pending_share[token] = (space.user_id, display, title_hint[:80])
-            _trim(_pending_share)
-            share_kb = _share_keyboard(token)
-        if share_kb:
-            rows += share_kb.inline_keyboard
-        if rows:
-            caption = ("📰 Открыть страницы" if refs else "") + (
-                (" · " if refs else "") + "📤 поделиться с командой?" if share_kb else "")
-            try:
-                await msg.answer(caption or "Действия:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-            except Exception as exc:  # noqa: BLE001
-                log.warning("private: action buttons failed: %s", exc)
 
     # ------------------------------------------------------------- commands
 
@@ -1765,22 +1705,11 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             return
         if arg.startswith("lnk_") and await is_private_allowed(db, uid):
             # deep-link «открыть страницу» из ответа бота
-            raw = await db.get_state(arg, "")
-            parts = raw.split("|")
-            if len(parts) == 3:
-                owner, cfg_name, rel = parts
-            elif len(parts) == 2:
-                owner, rel = parts
-                cfg_name = f"users/{owner}"
+            found = await reader.find(db, arg.removeprefix("lnk_"), uid, _display_name(msg))
+            if found:
+                await _show_artifact(msg, *found)
             else:
-                owner, cfg_name, rel = "", "", ""
-            sslug = shared_slug_of(cfg_name) if cfg_name.startswith("shared/") else None
-            if rel and ((sslug and await db.shared_role(sslug, uid) != "none")
-                        or (owner.isdigit() and int(owner) == uid)):
-                sp = PersonalSpace.shared(sslug, _display_name(msg)) if sslug else orch.personal_space(uid, _display_name(msg))  # type: ignore[arg-type]
-                await _show_artifact(msg, sp, rel)
-            else:
-                await msg.reply("Ссылка устарела или не твоя.")
+                await msg.reply("Страницы больше нет или доступ к ней закрыт.")
             return
         if not await is_private_allowed(db, uid):
             await msg.reply(
@@ -2266,60 +2195,6 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             await msg.reply("Не нашёл. Использование: /show <№ из /list | имя | путь>")
             return
         await _show_artifact(msg, space, rel)
-
-    def _view_kb(user_id: int, rel: str) -> InlineKeyboardMarkup:
-        token = uuid.uuid4().hex[:10]
-        _pending_view[token] = (user_id, rel)
-        _trim(_pending_view)
-        row = [InlineKeyboardButton(text="📄 .md файл", callback_data=f"pfile:{token}")]
-        if settings.telegraph_enabled:
-            row.insert(0, InlineKeyboardButton(text="📰 Открыть статьёй", callback_data=f"ptg:{token}"))
-        return InlineKeyboardMarkup(inline_keyboard=[row])
-
-    @router.callback_query(F.data.startswith("pfile:"))
-    async def cb_send_file(cb: CallbackQuery) -> None:
-        token = (cb.data or "").split(":", 1)[1]
-        entry = _pending_view.get(token)
-        if not entry or not cb.from_user or cb.from_user.id != entry[0]:
-            await cb.answer("⌛ устарело")
-            return
-        space = orch.personal_space(entry[0])
-        path = space.root / entry[1]
-        await cb.answer()
-        try:
-            await cb.message.answer_document(FSInputFile(path), caption=entry[1])  # type: ignore[union-attr]
-        except Exception as exc:  # noqa: BLE001
-            if cb.message:
-                await cb.message.answer(f"Не удалось отправить файл: {_esc(str(exc))}", parse_mode="HTML")
-
-    @router.callback_query(F.data.startswith("ptg:"))
-    async def cb_telegraph(cb: CallbackQuery) -> None:
-        token = (cb.data or "").split(":", 1)[1]
-        entry = _pending_view.get(token)
-        if not entry or not cb.from_user or cb.from_user.id != entry[0]:
-            await cb.answer("⌛ устарело")
-            return
-        if not settings.telegraph_enabled:
-            await cb.answer("Telegraph выключен", show_alert=True)
-            return
-        space = orch.personal_space(entry[0])
-        rel = entry[1]
-        await cb.answer("публикую…")
-        try:
-            md = space.read_artifact(rel)
-            url = await TelegraphClient(db, author_name=space.display_name).publish_markdown(
-                md, title=page_title(md, rel.rsplit("/", 1)[-1][:-3]), author=space.display_name,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("telegraph publish failed: %s", exc)
-            if cb.message:
-                await cb.message.answer(f"❌ Telegraph: {_esc(str(exc))}", parse_mode="HTML")
-            return
-        if cb.message:
-            await cb.message.answer(
-                f"📰 {url}\n<i>Страница публична по ссылке (без индексации).</i>",
-                parse_mode="HTML", disable_web_page_preview=False,
-            )
 
     @router.message(Command("del", "delete", "rm"))
     async def cmd_del(msg: Message, command: CommandObject) -> None:
@@ -3354,6 +3229,7 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
                         await msg.reply("Привязка темы изменилась. Открой /stock заново.")
                         return
                     stock_turn = StockTurn(stock, attached)
+            expense_turn = spending.ExpenseTurn.open(db, space, ws["project_slug"]) if ws and not stock_turn else None
             history = await _history(msg, SHARED_PREFIX + ws["project_slug"] if space.is_shared and ws else None)
             if not has_media:
                 await _react(bot, msg, "👀")
@@ -3372,7 +3248,7 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
                 space, agent_text or "(без текста — см. вложение)",
                 message_id=msg.message_id, attached_media=attached, history=history,
                 workspace=ws, progress=progress,
-                stock_turn=stock_turn,
+                stock_turn=stock_turn, expense_turn=expense_turn,
                 workspace_fn=_workspace_tool_fn(msg, pspace, space),
                 author_name=who, author_id=author_id, chat_id=msg.chat.id,
                 thread_id=_thread_id(msg),
@@ -3438,7 +3314,11 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             title_hint = (text or transcript or "Ответ").splitlines()[0]
             if routed_tid is not None and ws_name:
                 answer = f"📌 {ws_name} (воркспейс по умолчанию)\n\n{answer}"
-            await _send_agent_answer(msg, space, answer, title_hint=title_hint, ws_name=ws_name, voice=voice)
+            await _send_agent_answer(msg, space, answer, title_hint=title_hint, ws_name=ws_name, voice=voice,
+                                     own_page=f"wiki/projects/{ws['project_slug']}.md" if ws else "",
+                                     extra=await expense_turn.button() if expense_turn else None)
+            if expense_turn:
+                await expense_turn.finish(msg)
             if stock_turn:
                 for draft_id, _ in stock_turn.drafts:
                     await storage.show_draft(msg, stock_turn.stock, draft_id)

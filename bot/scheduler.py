@@ -97,6 +97,14 @@ def build_scheduler(db: DB, orch: Orchestrator) -> AsyncIOScheduler:
     scheduler.add_job(school_reminders, "cron", hour=19, minute=0,
                       id="school_reminders", replace_existing=True, coalesce=True)
 
+    async def spending_month() -> None:
+        from .handlers.spending import monthly
+        if await db.get_state("paused", "0") != "1":
+            await monthly(db, orch)
+
+    scheduler.add_job(spending_month, "cron", day=1, hour=10, minute=0, id="spending_month",
+                      replace_existing=True, coalesce=True, misfire_grace_time=6 * 3600)
+
     async def nightly_backup() -> None:
         copy = await db.backup(settings.data_path / "backups" / "daily")
         log.info("database copy: %s, %d KB", copy.name, copy.stat().st_size // 1024)

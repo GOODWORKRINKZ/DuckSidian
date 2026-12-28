@@ -252,7 +252,7 @@ class MediaAI:
 
     async def describe_image_b64(self, b64: str, mime: str = "image/jpeg",
                                  prompt: str | None = None) -> str:
-        """Описание изображения через мультимодальную модель (MiniMax-M3)."""
+        """Описание изображения: MiniMax-M3, а при сбое или исчерпанном лимите — Qwen, если есть ключ."""
         if not self.configured:
             raise MediaAIError("MINIMAX_API_KEY не задан")
         prompt = prompt or (
@@ -271,13 +271,23 @@ class MediaAI:
             "max_tokens": settings.minimax_vision_max_tokens,
             "temperature": 0.2,
         }
-        if not settings.minimax_vision_thinking:
-            body["thinking"] = {"type": "disabled"}
+        spare = settings.qwen_api_key and settings.capture_vision_model
+        try:
+            extra = {} if settings.minimax_vision_thinking else {"thinking": {"type": "disabled"}}
+            return await self._see(f"{self.base_url}/v1/chat/completions", self.api_key, {**body, **extra},
+                                   timeout=60 if spare else None)
+        except (MediaAIError, httpx.HTTPError) as exc:
+            if not spare:
+                raise
+            log.warning("minimax vision failed, asking %s: %r", spare, exc)
+        body["messages"][0]["content"][1]["image_url"].pop("detail")
+        return await self._see(settings.qwen_base_url.rstrip("/") + "/chat/completions", settings.qwen_api_key,
+                               {**body, "model": spare, "enable_thinking": False})
+
+    async def _see(self, url: str, key: str, body: dict[str, Any], timeout: float | None = None) -> str:
         resp = await self._client.post(
-            f"{self.base_url}/v1/chat/completions",
-            headers=self._headers(**{"Content-Type": "application/json"}),
-            json=body,
-        )
+            url, headers={"Authorization": f"Bearer {key}"}, json=body,
+            timeout=timeout or httpx.USE_CLIENT_DEFAULT)
         if resp.status_code >= 400:
             raise MediaAIError(f"vision HTTP {resp.status_code}: {resp.text[:300]}")
         d = resp.json()
@@ -290,8 +300,7 @@ class MediaAI:
         text = _strip_think(msg.get("content") or "")
         usage = d.get("usage") or {}
         tokens_log.info("media vision model=%s prompt=%s compl=%s",
-                        settings.minimax_vision_model,
-                        usage.get("prompt_tokens"), usage.get("completion_tokens"))
+                        body["model"], usage.get("prompt_tokens"), usage.get("completion_tokens"))
         if not text:
             # Пустота — сбой, а не описание: не даём ей попасть в кэш и sidecar.
             raise MediaAIError(

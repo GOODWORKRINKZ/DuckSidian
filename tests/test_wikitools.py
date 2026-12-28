@@ -219,7 +219,11 @@ async def test_successful_writes_footer(tmp_path: Path) -> None:
                           user_prompt="u", write_tools=PERSONAL_WRITE_TOOLS)
     assert run.writes == {"wiki/notes/a.md": "write_file"}
     footer = writes_footer(run.writes)
-    assert footer == "✍️ Изменено: `wiki/notes/a.md` (создан/перезаписан)"
+    assert footer == "✍️ Изменено: `wiki/notes/a.md`"
+    # Своя страница, служебные файлы и то, что ответ уже назвал, под ответом не повторяются.
+    writes = {"wiki/projects/Траты.md": "edit_file", "index.md": "append_file", "wiki/notes/b.md": "delete_file", **run.writes}
+    assert writes_footer(writes, "Записал в wiki/notes/a.md", "wiki/projects/Траты.md") == "✍️ Изменено: `wiki/notes/b.md` (удалён)"
+    assert writes_footer(writes, "wiki/notes/a.md, wiki/notes/b.md", "wiki/projects/Траты.md") == ""
     assert add_footer("Ок\n\nIMAGES:\nraw/a.png", footer) == f"Ок\n\n{footer}\n\nIMAGES:\nraw/a.png"
 
 

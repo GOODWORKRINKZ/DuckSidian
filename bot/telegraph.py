@@ -1,9 +1,8 @@
-"""Публикация markdown-страниц vault'а в Telegraph (telegra.ph) для красивого
-просмотра в Telegram (Instant View).
+"""Публикация одной страницы vault'а на telegra.ph по явной просьбе (handlers/reader.py).
 
-Внимание: страницы Telegraph публичны по ссылке (без индексации, но URL угадать
-нельзя). Включается TELEGRAPH_ENABLED; access_token создаётся один раз и
-хранится в state БД.
+Внимание: telegra.ph — открытый сайт. Адрес страницы собран из заголовка и даты, его можно
+угадать, а удалить страницу нельзя, только заменить содержимое. Сам бот ничего туда не
+выкладывает. access_token создаётся один раз и хранится в state БД.
 
 Конвертер — подмножество markdown: заголовки, списки, цитаты, код, жирный/курсив,
 ссылки, wikilinks ([[X]] → жирный текст), embed'ы медиа ([[raw/assets/…]] → 📎 имя).
@@ -11,6 +10,7 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
 from typing import Any
@@ -188,7 +188,6 @@ def page_title(md: str, fallback: str) -> str:
 
 
 def _trim_nodes(nodes: list[Node], limit: int = _MAX_CONTENT_BYTES) -> list[Node]:
-    import json
     out: list[Node] = []
     size = 2
     for n in nodes:
@@ -226,39 +225,24 @@ class TelegraphClient:
         self._token = tok
         return tok
 
-    async def publish_markdown(self, md: str, *, title: str, author: str | None = None,
-                               existing_path: str | None = None) -> str:
-        """Создать страницу из markdown (или обновить existing_path). Возвращает URL."""
-        url, _ = await self.publish_markdown_ex(md, title=title, author=author, existing_path=existing_path)
-        return url
+    async def _send(self, method: str, title: str, nodes: list[Node], author: str) -> dict:
+        async with httpx.AsyncClient(timeout=30) as client:
+            answer = await client.post(f"{TELEGRAPH_API}/{method}", data={
+                "access_token": await self._ensure_token(), "title": title[:256] or "Без названия",
+                "author_name": author[:128], "content": json.dumps(nodes, ensure_ascii=False)})
+            answer.raise_for_status()
+            result = answer.json()
+        if not result.get("ok"):
+            raise RuntimeError(f"telegraph {method.split('/')[0]}: {result.get('error')}")
+        return result["result"]
 
-    async def publish_markdown_ex(self, md: str, *, title: str, author: str | None = None,
-                                  existing_path: str | None = None) -> tuple[str, str]:
-        """То же, но возвращает (url, path). path нужен для последующего editPage —
-        так у страницы vault'а остаётся стабильный URL."""
-        import json
-        token = await self._ensure_token()
-        nodes = _trim_nodes(md_to_nodes(md))
-        payload = {
-            "access_token": token,
-            "title": html.unescape(title)[:256] or "Без названия",
-            "author_name": (author or self._author)[:128],
-            "content": json.dumps(nodes, ensure_ascii=False),
-            "return_content": "false",
-        }
-        async with httpx.AsyncClient(timeout=30) as c:
-            if existing_path:
-                r = await c.post(f"{TELEGRAPH_API}/editPage/{existing_path}", data=payload)
-            else:
-                r = await c.post(f"{TELEGRAPH_API}/createPage", data=payload)
-            r.raise_for_status()
-            d = r.json()
-        if not d.get("ok"):
-            if existing_path:
-                # страница пропала/чужой токен — создаём новую
-                return await self.publish_markdown_ex(md, title=title, author=author)
-            raise RuntimeError(f"telegraph createPage: {d.get('error')}")
-        url = d["result"]["url"]
-        path = d["result"].get("path") or url.rsplit("/", 1)[-1]
-        log.info("telegraph page: %s (%d nodes, %s)", url, len(nodes), "edit" if existing_path else "new")
-        return url, path
+    async def publish(self, md: str, *, title: str, author: str) -> tuple[str, str]:
+        """Новая открытая страница: (адрес, path для close)."""
+        page = await self._send("createPage", html.unescape(title), _trim_nodes(md_to_nodes(md)), author)
+        log.info("telegraph page published: %s", page["path"])
+        return page["url"], page["path"]
+
+    async def close(self, path: str) -> None:
+        """Удалить страницу Telegraph не даёт, поэтому заменяем её заглушкой."""
+        await self._send(f"editPage/{path}", "Страница закрыта", [{"tag": "p", "children": ["Доступ закрыт."]}], self._author)
+        log.info("telegraph page closed: %s", path)

@@ -850,6 +850,7 @@ class ToolExecutor:
         self._share_fn = share_fn
         self._workspace_fn = workspace_fn
         self.stock = None  # Provided only for an explicitly enabled private workspace.
+        self.expenses = None  # Только в воркспейсе, где на странице ведут журнал трат.
         # Личный режим: вопрос с кнопками в чат пользователя (ask_choice).
         self._choice_fn = choice_fn
         # Внешние вызовы этого хода (ключ → результат): повтор не ходит наружу снова.
@@ -995,6 +996,8 @@ class ToolExecutor:
                 if self.stock is None:
                     return "ERROR: учёт здесь не подключён."
                 return await self.stock.call(name, arguments)
+            if name == "expenses":
+                return await self.expenses.call(arguments) if self.expenses else "ERROR: журнала трат здесь нет."
             if name == "get_current_time":
                 import datetime as _dt
                 import zoneinfo as _zi

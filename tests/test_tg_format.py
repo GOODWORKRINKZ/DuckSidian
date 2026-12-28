@@ -1,3 +1,6 @@
+import re
+from random import Random
+
 from bot.tg_format import md_to_tg_html, split_tg_chunks
 
 
@@ -111,6 +114,46 @@ def test_split_chunks_does_not_break_pre():
         assert open_count == close_count, (
             f"несбалансированные теги <pre>: открыто={open_count}, закрыто={close_count}\n{p[:200]}"
         )
+
+
+def closed(part):
+    opened = []
+    for close, name in re.findall(r"<(/?)([a-z]+)[^<>]*>", part):
+        if not close:
+            opened.append(name)
+        elif not opened or opened.pop() != name:
+            return False
+    return not opened
+
+
+def test_any_markdown_gives_valid_html():
+    """Из-за тега не на месте Telegram отклоняет ответ целиком: так терялись страницы с цитатами."""
+    assert md_to_tg_html("> **жирный\n\nдальше** и *курсив\n> цитата*").count("<b>") >= 1
+    pieces = ["**", "*", "_", "__", "~~", "`", "```", "> ", "- ", "# ", "\n", "\n\n", "слово", " и ", "<b>", "&", "[[x|y]]",
+              "[a](https://e.org)", "| a | b |", "---"]
+    random = Random(7)
+    for _ in range(3000):
+        text = "".join(random.choice(pieces) for _ in range(random.randint(1, 30)))
+        page = md_to_tg_html(text)
+        assert closed(page), text
+        assert all(closed(part) for part in split_tg_chunks(page, limit=60)), text
+
+
+def test_split_keeps_every_tag_closed():
+    """Незакрытый тег Telegram отклоняет вместе со всем ответом."""
+    quote = "<blockquote>" + "\n".join(f"строка <b>{number}</b> & ещё" for number in range(400)) + "</blockquote>"
+    link = "<b>" + "слово " * 900 + '<a href="https://example.org/a b">ссылка</a></b>'
+    for text in (quote, link, "x" * 9000, "<i>" + "&amp;" * 2000 + "</i>"):
+        parts = split_tg_chunks(text, limit=1000)
+        assert len(parts) > 1 and all(len(part) <= 1000 for part in parts)
+        for part in parts:
+            opened = []
+            for close, name in re.findall(r"<(/?)([a-z]+)[^<>]*>", part):
+                assert not close or opened.pop() == name
+                if not close:
+                    opened.append(name)
+            assert not opened and not re.search(r"&(?!amp;| )|<[^>]*$", part)
+        assert re.sub(r"<[^>]*>|\s", "", "".join(parts)) == re.sub(r"<[^>]*>|\s", "", text)
 
 
 def test_split_chunks_pre_fits_no_split():

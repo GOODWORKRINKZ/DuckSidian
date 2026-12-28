@@ -15,6 +15,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from dataclasses import dataclass
 
@@ -58,13 +59,14 @@ log = logging.getLogger(__name__)
 UNCONFIRMED_WRITE_NOTE = "⚠️ в vault ничего не записано"
 
 
-_WRITE_VERB = {"write_file": "создан/перезаписан", "delete_file": "удалён", "move_file": "перенесён"}
+_WRITE_VERB = {"delete_file": "удалён", "move_file": "перенесён"}
 
 
-def writes_footer(writes: dict[str, str], limit: int = 8) -> str:
-    """Сводка реально изменённых файлов — генерирует код по логу инструментов, а не
-    модель, поэтому «записал» в ответе всегда можно сверить."""
-    paths = [p for p in writes if p.endswith(".md") and not p.startswith("raw/")]
+def writes_footer(writes: dict[str, str], answer: str = "", own_page: str = "", limit: int = 6) -> str:
+    """Какие страницы реально изменены: по логу инструментов, а не со слов модели. Страницу
+    самого воркспейса, служебные index/log и то, что ответ уже назвал, не повторяем."""
+    paths = [p for p in writes if p.endswith(".md") and not p.startswith("raw/")
+             and p not in ("index.md", "log.md", own_page) and p not in answer]
     if not paths:
         return ""
     items = []
@@ -460,13 +462,17 @@ class Orchestrator:
         thread_id: int | None = None,
         interject: Any = None,
         stock_turn: Any = None,
+        expense_turn: Any = None,
     ) -> str:
         """Один ход диалога в личном режиме: агент классифицирует сообщение
         (запись / поиск / управление артефактами / разговор) и действует.
         author_* — кто написал реплику (в общем vault у space user_id=0);
         chat_id — личка-источник (для якоря raw/inbox в общем vault).
         Возвращает текст ответа пользователю (markdown, возможно с блоком IMAGES:)."""
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")      # имя файла raw/inbox
+        local = datetime.now(ZoneInfo(settings.tz))
+        # Время пишем в самом конце промпта: иначе каждую минуту сбрасывался бы кэш всего, что ниже.
+        day = f"{local:%Y-%m-%d} ({('пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс')[local.weekday()]})"
         chats = settings.get_chats()
         chats_desc = ", ".join(f"`{c.name}`" for c in chats) or "(нет)"
 
@@ -498,6 +504,11 @@ class Orchestrator:
             executor.stock = stock_turn
             tools = tools + STOCK_TOOLS
             system += stock_turn.prompt()
+        if expense_turn is not None:
+            from .handlers.spending import TOOL as EXPENSE_TOOL
+            executor.expenses = expense_turn
+            tools = tools + [EXPENSE_TOOL]
+            system += expense_turn.prompt()
         skills = load_skills(space.wiki.root)
         skills_block = (f"СКИЛЫ (use_skill(name), когда запрос подходит):\n{catalog(skills)}\n"
                         if skills else "")
@@ -553,7 +564,7 @@ class Orchestrator:
         author_id = author_id if author_id is not None else space.user_id
         if space.is_shared:
             who_block = (
-                f"Сегодня: {today}. Совместный воркспейс shared/{space.shared_slug} — общий vault "
+                f"Сегодня: {day}. Совместный воркспейс shared/{space.shared_slug} — общий vault "
                 "нескольких участников.\n"
                 f"Автор этой реплики: {author_name} (user_id={author_id}). Реплики других "
                 "участников в истории диалога помечены «[Имя]: …» — не приписывай их автору "
@@ -562,7 +573,7 @@ class Orchestrator:
                 f"в конце строки «— {author_name}» (для чужих реплик из истории — их имя).\n"
             )
         else:
-            who_block = f"Сегодня: {today}. Владелец: {author_name} (user_id={author_id}).\n"
+            who_block = f"Сегодня: {day}. Владелец: {author_name} (user_id={author_id}).\n"
         anchor = space.msg_anchor(message_id, chat_id if chat_id is not None else author_id)
         forwarded = is_forward(text)
         fwd_block = (forward_hint(author_name) + "\n\n") if forwarded else ""
@@ -576,7 +587,7 @@ class Orchestrator:
             f"--- КОНТЕКСТ VAULT (не читай эти файлы через read_file) ---\n{head_ctx}{pinned_block}\n"
             f"--- КОНЕЦ КОНТЕКСТА ---\n\n"
             f"{fwd_block}"
-            f"СООБЩЕНИЕ ПОЛЬЗОВАТЕЛЯ:\n{text.strip()}{media_block}"
+            f"СООБЩЕНИЕ ПОЛЬЗОВАТЕЛЯ ({local:%H:%M}):\n{text.strip()}{media_block}"
         )
         def answer_check(ans: str) -> str | None:
             if forwarded and asks_for_author(ans):
@@ -605,6 +616,7 @@ class Orchestrator:
         if settings.git_autocommit:
             commit_and_push(f"personal {space.user_id}: turn")
         answer = strip_footers((run.summary or "").strip())
+        own_page = f"wiki/projects/{workspace['project_slug']}.md" if workspace and answer else ""
         if not answer:
             # Пустой finish (модель всё сказала в tool-call'ах) — иначе уйдёт один футер «Изменено».
             log.warning("personal: empty answer from agent — space=%s writes=%s tools=%s",
@@ -629,7 +641,7 @@ class Orchestrator:
         if run.unconfirmed_write:
             answer = mark_unconfirmed_write(answer)
         else:
-            answer = add_footer(answer, writes_footer(run.writes))
+            answer = add_footer(answer, writes_footer(run.writes, answer, own_page))
         return _check_pdf_attachment(answer)
 
     @staticmethod

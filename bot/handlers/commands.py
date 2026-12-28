@@ -326,9 +326,9 @@ async def _download_ask_media(bot: Bot, source_msg: Message, wiki: Wiki) -> list
     return results
 
 
-async def _reply_html(msg: Message, markdown_text: str) -> list[int]:
-    """Возвращает список message_id отправленных сообщений."""
-    """Отправить markdown-ответ агента в Telegram чанками.
+async def _reply_html(msg: Message, markdown_text: str, reply_markup: InlineKeyboardMarkup | None = None) -> list[int]:
+    """Отправить markdown-ответ агента в Telegram чанками. Возвращает их message_id.
+    Кнопки reply_markup — под последним чанком.
 
     Устойчив к:
     - удалённому исходному сообщению (msg.reply → падает в msg.answer);
@@ -344,7 +344,7 @@ async def _reply_html(msg: Message, markdown_text: str) -> list[int]:
 
     homeless = False      # тему удалили, пока агент работал
 
-    async def _send_chunk(chunk: str, use_reply: bool) -> "Message | None":
+    async def _send_chunk(chunk: str, use_reply: bool, markup=None) -> "Message | None":
         nonlocal homeless
         backoffs = [0, 0, 0, 2, 5]
         for i, delay in enumerate(backoffs):
@@ -352,11 +352,11 @@ async def _reply_html(msg: Message, markdown_text: str) -> list[int]:
                 await asyncio.sleep(delay)
             try:
                 if homeless:
-                    return await msg.bot.send_message(msg.chat.id, chunk, parse_mode="HTML")
+                    return await msg.bot.send_message(msg.chat.id, chunk, parse_mode="HTML", reply_markup=markup)
                 if use_reply:
-                    return await msg.reply(chunk, parse_mode="HTML")
+                    return await msg.reply(chunk, parse_mode="HTML", reply_markup=markup)
                 else:
-                    return await msg.answer(chunk, parse_mode="HTML")
+                    return await msg.answer(chunk, parse_mode="HTML", reply_markup=markup)
             except TelegramBadRequest as exc:
                 # Исходное сообщение удалили — переключаемся на answer. Telegram пишет и
                 # «reply message not found», и «message to be replied not found».
@@ -378,8 +378,8 @@ async def _reply_html(msg: Message, markdown_text: str) -> list[int]:
 
     use_reply = True
     sent_ids: list[int] = []
-    for chunk in chunks:
-        sent_msg = await _send_chunk(chunk, use_reply=use_reply)
+    for number, chunk in enumerate(chunks, 1):
+        sent_msg = await _send_chunk(chunk, use_reply=use_reply, markup=reply_markup if number == len(chunks) else None)
         if not sent_msg:
             log.error("chunk delivery failed; full agent answer follows:\n%s", markdown_text)
             break

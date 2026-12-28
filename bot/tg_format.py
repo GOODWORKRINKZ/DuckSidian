@@ -271,51 +271,87 @@ def md_to_tg_html(text: str, tg_chat_id: int | None = None) -> str:
     # 7) Схлопнуть лишние пустые строки (>2 подряд → 2).
     text = re.sub(r"\n{3,}", "\n\n", text).strip("\n")
 
-    return text
+    return well_formed(text)
+
+
+_TAG = re.compile(r"<(/?)([a-z]+)(?:\s[^<>]*)?>")
+
+
+def well_formed(text: str) -> str:
+    """Исправить пересекающиеся и незакрытые теги: из-за одного такого Telegram отклоняет всё сообщение."""
+    result: list[str] = []
+    opened: list[tuple[str, str]] = []
+    last = 0
+    for match in _TAG.finditer(text):
+        result.append(text[last:match.start()])
+        last = match.end()
+        name = match[2]
+        if not match[1]:
+            opened.append((name, match[0]))
+            result.append(match[0])
+        elif any(name == other for other, _ in opened):
+            inner = []
+            while opened[-1][0] != name:
+                inner.append(opened.pop())
+                result.append(f"</{inner[-1][0]}>")
+            opened.pop()
+            result.append(match[0])
+            for tag in reversed(inner):
+                opened.append(tag)
+                result.append(tag[1])
+    result.append(text[last:])
+    return "".join(result) + "".join(f"</{name}>" for name, _ in reversed(opened))
+
+
+def _cut(line: str, room: int) -> int:
+    """Где разрезать строку длиннее сообщения: по пробелу и не внутри тега или &amp;."""
+    cut = line.rfind(" ", room // 2, room)
+    cut = cut if cut > 0 else room
+    opened = max(line.rfind("<", 0, cut), line.rfind("&", 0, cut))
+    closed = max(line.rfind(">", 0, cut), line.rfind(";", 0, cut))
+    return opened if opened > max(closed, 0) else cut
+
+
+def _balance(chunks: list[str]) -> list[str]:
+    result: list[str] = []
+    opened: list[tuple[str, str]] = []
+    for chunk in chunks:
+        chunk = "".join(tag for _, tag in opened) + chunk
+        opened = []
+        for match in _TAG.finditer(chunk):
+            if not match[1]:
+                opened.append((match[2], match[0]))
+            elif opened and opened[-1][0] == match[2]:
+                opened.pop()
+        result.append(chunk + "".join(f"</{name}>" for name, _ in reversed(opened)))
+    return result
 
 
 def split_tg_chunks(text: str, limit: int = TG_LIMIT) -> list[str]:
     """Разбить готовый HTML на куски ≤ limit символов по границам строк.
 
-    Не разрывает <pre>...</pre> блоки. Если один <pre>-блок сам по себе
-    больше limit, вставляет </pre>\\n<pre> в точке разреза.
+    Тег, открытый в одном куске и закрытый в другом, Telegram не принимает, и ответ не уходит.
+    Поэтому на разрезе теги закрываем, а в следующем куске открываем снова.
     """
     if len(text) <= limit:
         return [text]
+    room = limit - min(200, limit // 10)        # запас на теги у разреза
     chunks: list[str] = []
-    buf: list[str] = []
-    cur = 0
-    in_pre = False
+    lines: list[str] = []
+    size = 0
     for line in text.split("\n"):
-        ln = len(line) + 1
-        if cur + ln > limit and buf:
-            if in_pre:
-                # Внутри <pre>: закрыть блок, сбросить, открыть заново.
-                buf.append("</pre>")
-                chunks.append("\n".join(buf))
-                buf = ["<pre>"]
-                cur = len("<pre>") + 1
-            elif ln > limit:
-                # Очень длинная строка вне <pre> — жёсткое разрезание.
-                chunks.append("\n".join(buf))
-                buf, cur = [], 0
-                for i in range(0, len(line), limit):
-                    chunks.append(line[i : i + limit])
-                continue
-            else:
-                # Обычный переполнение вне <pre>.
-                chunks.append("\n".join(buf))
-                buf, cur = [], 0
-        buf.append(line)
-        cur += ln
-        # Обновляем состояние after добавления строки.
-        if "<pre>" in line and "</pre>" not in line:
-            in_pre = True
-        elif "</pre>" in line:
-            in_pre = False
-    if buf:
-        chunks.append("\n".join(buf))
-    return chunks
+        if lines and size + len(line) + 1 > room:
+            chunks.append("\n".join(lines))
+            lines, size = [], 0
+        while len(line) > room:
+            cut = _cut(line, room)
+            chunks.append(line[:cut])
+            line = line[cut:]
+        lines.append(line)
+        size += len(line) + 1
+    if lines:
+        chunks.append("\n".join(lines))
+    return _balance(chunks)
 
 
 # ---------------------------------------------------------------------------
