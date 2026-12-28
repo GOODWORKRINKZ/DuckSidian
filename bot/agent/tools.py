@@ -898,7 +898,9 @@ class ToolExecutor:
             size = (self.wiki.root / rel).stat().st_size
         except OSError:
             size = 0
-        if size > self.PAGE_WARN_CHARS and rel.startswith("wiki/projects/"):
+        # Журнал трат большим и должен быть: совет вынести строки испортил бы отчёт.
+        ledger = self.expenses is not None and rel == self.expenses.rel
+        if size > self.PAGE_WARN_CHARS and rel.startswith("wiki/projects/") and not ledger:
             notes.append(
                 f"⚠️ страница проекта {size // 1024} КБ — слишком большая. Историю держи в "
                 "log.md, разборы — в wiki/research/, в проекте только Цель/Статус/актуальные "

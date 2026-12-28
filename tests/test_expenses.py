@@ -109,6 +109,17 @@ async def test_agent_gets_exact_numbers(ledger):
     assert all(len(button.callback_data.encode()) <= 64 for row in call.kwargs["reply_markup"].inline_keyboard for button in row)
 
 
+async def test_big_ledger_is_not_asked_to_shrink(ledger):
+    from bot.agent.tools import ToolExecutor
+    path = "wiki/projects/Траты.md"
+    ledger.space.wiki.write_file(path, PAGE + "- 09.12 · 5 ₽ · Магнит · спички · быт · Ivan P\n" * 900)
+    line = {"path": path, "old_string": "## Решения\n", "new_string": "## Решения\n- да\n"}
+    executor = ToolExecutor(ledger.space.wiki, None)
+    assert "слишком большая" in await executor.call("edit_file", line)
+    executor.expenses = spending.ExpenseTurn.open(ledger.db, ledger.space, "Траты")
+    assert "слишком большая" not in await executor.call("edit_file", dict(line, new_string="## Решения\n- нет\n"))
+
+
 async def test_strangers_do_not_see_the_report(ledger):
     turn = spending.ExpenseTurn.open(ledger.db, ledger.space, "Траты")
     data = (await turn.button())[0].callback_data
