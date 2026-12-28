@@ -125,6 +125,18 @@ def mark_unconfirmed_write(answer: str) -> str:
 tokens_log = logging.getLogger("bot.tokens")
 
 
+def _vault_head(wiki: Wiki) -> str:
+    """AGENTS.md, index.md и шаблон проекта одним блоком: сам агент их читать не должен."""
+    parts = []
+    for rel, cap in (("AGENTS.md", 8_000), ("index.md", 6_000), ("wiki/projects/_template.md", 2_000)):
+        try:
+            text = (wiki.root / rel).read_text(encoding="utf-8")
+        except OSError:
+            text = "(нет файла)"
+        parts.append(f"=== {rel} ===\n" + (text if len(text) <= cap else text[:cap] + "\n...[truncated]"))
+    return "\n\n".join(parts)
+
+
 def _chat_wiki(chat_cfg: ChatConfig) -> Wiki:
     """Вернуть Wiki для конкретного чата (vault/<name>/).
 
@@ -447,6 +459,7 @@ class Orchestrator:
         chat_id: int | None = None,
         thread_id: int | None = None,
         interject: Any = None,
+        stock_turn: Any = None,
     ) -> str:
         """Один ход диалога в личном режиме: агент классифицирует сообщение
         (запись / поиск / управление артефактами / разговор) и действует.
@@ -478,6 +491,13 @@ class Orchestrator:
             space.wiki, space.cfg, team_wikis=self._team_wikis(), share_fn=share_fn,
             workspace_fn=workspace_fn, choice_fn=choice_fn,
         )
+        tools = personal_tool_schemas()
+        system = PERSONAL_SYSTEM
+        if stock_turn is not None:
+            from .storage.agent import TOOLS as STOCK_TOOLS
+            executor.stock = stock_turn
+            tools = tools + STOCK_TOOLS
+            system += stock_turn.prompt()
         skills = load_skills(space.wiki.root)
         skills_block = (f"СКИЛЫ (use_skill(name), когда запрос подходит):\n{catalog(skills)}\n"
                         if skills else "")
@@ -566,10 +586,10 @@ class Orchestrator:
         run = await run_agent(
             client=self.client,
             executor=executor,
-            system_prompt=PERSONAL_SYSTEM,
+            system_prompt=system,
             user_prompt=user_prompt,
             max_steps=settings.personal_agent_max_steps,
-            tools=personal_tool_schemas(),
+            tools=tools,
             history=history,
             force_finish_hint=(
                 "СТОП. Шаги кончились, инструментов больше нет. Ответь пользователю "
@@ -1089,23 +1109,7 @@ class Orchestrator:
         n_msgs = content.count("\n---\n> **")
         rel = f"raw/daily/{date_iso}.md"
 
-        # Один раз читаем «головной» контекст vault и встраиваем в каждый чанк.
-        def _read_or(p: Path, cap: int) -> str:
-            try:
-                t = p.read_text(encoding="utf-8")
-            except OSError:
-                return "(нет файла)"
-            return t if len(t) <= cap else t[:cap] + "\n...[truncated]"
-
-        agents_md = _read_or(wiki.root / "AGENTS.md", 8_000)
-        index_md = _read_or(wiki.root / "index.md", 6_000)
-        template_md = _read_or(wiki.root / "wiki" / "projects" / "_template.md", 2_000)
-        head_ctx = (
-            "=== AGENTS.md ===\n" + agents_md
-            + "\n\n=== index.md ===\n" + index_md
-            + "\n\n=== wiki/projects/_template.md ===\n" + template_md
-        )
-
+        head_ctx = _vault_head(wiki)
         executor = self._make_executor(wiki, cfg)
 
         # 1+2: Прескан медиа и встраивание описаний в текст.
@@ -1338,6 +1342,34 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001
             log.exception("build_entity failed for %r", entity_name)
             return f"Ошибка build-entity: {exc}"
+
+    # --- ОТВЕТЫ НА ОТЛОЖЕННЫЕ ВОПРОСЫ ---
+
+    async def apply_decision(self, dispute: Any, answer: str, chat_cfg: ChatConfig | None = None) -> str:
+        """Внести в wiki ответ на вопрос, который агент отложил при ingest (/resolve)."""
+        cfg = chat_cfg or settings.get_chats()[0]
+        wiki = _chat_wiki(cfg)
+        user_prompt = (
+            "Ты отложил вопрос при ingest, и пользователь на него ответил. Внеси решение в wiki: найди "
+            "материалы через search_wiki и grep_file, создай или обнови нужные страницы и index.md по правилам "
+            "AGENTS.md. Новых вопросов не задавай. Если по ответу менять нечего, ничего не пиши. "
+            "В finish() скажи одной-двумя фразами, что сделано.\n\n"
+            f"Вопрос: {dispute['question']}\nКонтекст: {dispute['context'] or 'нет'}\n"
+            f"ОТВЕТ ПОЛЬЗОВАТЕЛЯ: {answer}\n\n"
+            f"--- КОНТЕКСТ VAULT ---\n{_vault_head(wiki)}\n--- КОНЕЦ КОНТЕКСТА ---"
+        )
+        try:
+            run = await run_agent(
+                client=self.client, executor=self._make_executor(wiki, cfg),
+                system_prompt=INGEST_SYSTEM, user_prompt=user_prompt, max_steps=20)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("apply_decision failed for #%s", dispute["id"])
+            return f"Ответ сохранён, но внести его в wiki не удалось: {exc}"
+        self._record_run(f"decision/{dispute['id']}", run)
+        self._append_log(wiki, f"decision | #{dispute['id']} | {run.steps} шагов | {'ok' if run.finished else 'partial'}")
+        if settings.git_autocommit:
+            commit_and_push(f"decision {cfg.name}: #{dispute['id']}")
+        return run.summary or "Готово."
 
     # --- ENTITY MERGE ---
 

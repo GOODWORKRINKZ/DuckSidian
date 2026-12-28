@@ -244,5 +244,5 @@ def members_report(ws_name: str, members: list[tuple[int, str, bool]], last_seen
         lines.append(f"\n⏳ Сейчас выполняется запрос <b>{_esc(rr.author)}</b> ({what}), {int(rr.elapsed(now))} с.")
     else:
         lines.append("\n💤 Сейчас никто ничего не выполняет.")
-    lines.append("\nУбрать участника (только владелец): /ws kick <user_id|@username>")
+    lines.append("\nУбрать участника (только владелец): <code>/ws kick @имя</code> или номер из скобок")
     return "\n".join(lines)

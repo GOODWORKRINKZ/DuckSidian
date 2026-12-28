@@ -250,7 +250,7 @@ def test_members_report_shows_last_seen_and_running(monkeypatch: pytest.MonkeyPa
     assert "• Таня (222) — писал вчера 14:00" in text          # 11:00 UTC вчера = 14:00 МСК
     assert "• 333 — ещё не писал здесь" in text
     assert "⏳ Сейчас выполняется запрос <b>Иван</b> («хлеб &lt;b&gt;»), 12 с." in text
-    assert text.rstrip().endswith("/ws kick <user_id|@username>")
+    assert "<code>/ws kick @имя</code>" in text.splitlines()[-1]
     idle = members_report("ws", members, {}, None, now)
     assert "💤 Сейчас никто ничего не выполняет." in idle
 

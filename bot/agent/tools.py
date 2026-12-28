@@ -849,6 +849,7 @@ class ToolExecutor:
         self._team_wikis: dict[str, Wiki] = team_wikis or {}
         self._share_fn = share_fn
         self._workspace_fn = workspace_fn
+        self.stock = None  # Provided only for an explicitly enabled private workspace.
         # Личный режим: вопрос с кнопками в чат пользователя (ask_choice).
         self._choice_fn = choice_fn
         # Внешние вызовы этого хода (ключ → результат): повтор не ходит наружу снова.
@@ -990,6 +991,10 @@ class ToolExecutor:
 
     async def _call_impl(self, name: str, arguments: dict[str, Any]) -> str:
         try:
+            if name in ("stock_find", "stock_plan"):
+                if self.stock is None:
+                    return "ERROR: учёт здесь не подключён."
+                return await self.stock.call(name, arguments)
             if name == "get_current_time":
                 import datetime as _dt
                 import zoneinfo as _zi

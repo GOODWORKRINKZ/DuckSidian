@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -406,6 +407,66 @@ def test_menu_keyboard() -> None:
     kb_admin = _menu_kb(admin=True)
     assert BTN_ADMIN in {b.text for row in kb_admin.keyboard for b in row}
     assert kb.is_persistent and kb.resize_keyboard
+    assert len(kb.keyboard) == 3
+
+
+def test_help_sections_fit_and_lead_back() -> None:
+    from bot.handlers import menu
+    start, kb = menu.help_view()
+    targets = [b.callback_data for row in kb.inline_keyboard for b in row]
+    assert {t.split(":")[-1] for t in targets} == {*menu.SECTIONS, "all"}
+    for target in targets:
+        text, back = menu.help_view(target.split(":")[-1])
+        assert text != start and len(text) < 4000 and back.inline_keyboard[0][0].callback_data == "pmenu:help"
+        # Telegram отклонит всё сообщение из-за одной лишней угловой скобки.
+        assert not re.sub(r"</?(?:b|i|code)>", "", text).count("<") and text.count("<b>") == text.count("</b>")
+    names = [name for name, _ in menu.COMMANDS]
+    assert len(set(names)) == len(names) and {"stock", "capture", "school", "help"} <= set(names)
+    # Каждая команда из меню должна быть описана в полном списке.
+    everything = menu.ALL_COMMANDS
+    assert all(f"/{name}" in everything for name in names if name not in ("menu", "help"))
+
+
+async def test_menu_buttons_and_more(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from aiogram import Bot, Dispatcher, Router
+    from aiogram.types import Update
+
+    from bot.config import settings
+    from bot.db import DB
+    from bot.handlers import menu, private
+
+    monkeypatch.setattr(settings, "telegram_private_users_raw", "111")
+    db = DB(tmp_path / "menu.sqlite3")
+    await db.init()
+    bot, calls = Bot("123456:test"), []
+
+    async def telegram(_, method, **kwargs):
+        calls.append(method)
+        return []
+
+    monkeypatch.setattr(bot.session, "make_request", telegram)
+    monkeypatch.setattr(private, "router", Router())
+    dp = Dispatcher()
+    orch = SimpleNamespace(personal_space=lambda *_: SimpleNamespace(user_id=111, cfg=None), list_projects=lambda cfg: [])
+    dp.include_router(private.setup(db, orch, bot))
+    user = {"id": 111, "first_name": "K", "is_bot": False}
+    base = {"date": 1234567890, "chat": {"id": 111, "type": "private"}, "from": user}
+    for i in (1, 2):
+        await dp.feed_update(bot, Update.model_validate({"update_id": i, "message": dict(base, message_id=i, text=menu.BTN_MORE)}))
+    keyboards = [m for m in calls if getattr(m, "reply_markup", None) and hasattr(m.reply_markup, "keyboard")]
+    assert len(keyboards) == 1, "the new buttons are sent once"
+    assert "Проекты" in str(calls[0].reply_markup)
+    button = {"id": "1", "chat_instance": "c", "from": user, "data": "pmenu:projects",
+              "message": dict(base, message_id=3, text="Ещё", **{"from": {"id": 9, "first_name": "Bot", "is_bot": True}})}
+    calls.clear()
+    await dp.feed_update(bot, Update.model_validate({"update_id": 3, "callback_query": button}))
+    assert any("Проектов пока нет" in (getattr(m, "text", "") or "") for m in calls)
+    calls.clear()
+    await dp.feed_update(bot, Update.model_validate({"update_id": 4, "callback_query": dict(button, data="pmenu:help:school")}))
+    assert calls[-1].__api_method__ == "editMessageText" and "Дневники детей" in calls[-1].text
+    await bot.session.close()
 
 
 def test_looks_auto_topic() -> None:
@@ -468,11 +529,11 @@ def test_whatsapp_parse_and_daily(space: PersonalSpace) -> None:
     txt = ("Messages and calls are end-to-end encrypted.\n"
            "[10/9/25, 10:22:09 AM] You: ага\n"
            "[10/9/25, 11:29:05 AM] You: вопрос про винты\nM2*12 400шт\n"
-           "[10/10/25, 12:04:00 PM] +7 985 858-61-48: M2*12---0.03юаней\n")
+           "[10/10/25, 12:04:00 PM] +7 900 000-00-00: M2*12---0.03юаней\n")
     assert looks_like_whatsapp(txt)
     msgs = parse_whatsapp(txt)
     assert len(msgs) == 3 and msgs[1]["text"] == "вопрос про винты\nM2*12 400шт"
-    assert msgs[2]["full_name"] == "+7 985 858-61-48" and msgs[0]["_dt"].strftime("%Y-%m-%d") == "2025-10-09"
+    assert msgs[2]["full_name"] == "+7 900 000-00-00" and msgs[0]["_dt"].strftime("%Y-%m-%d") == "2025-10-09"
     days = write_messages_as_daily(space.wiki, msgs, source="test")
     assert days == ["2025-10-09", "2025-10-10"]
     d = (space.root / "raw/daily/2025-10-09.md").read_text(encoding="utf-8")

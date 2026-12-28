@@ -81,4 +81,26 @@ def build_scheduler(db: DB, orch: Orchestrator) -> AsyncIOScheduler:
         replace_existing=True,
     )
 
+    async def stock_advice() -> None:
+        from .handlers.storage import weekly
+        if await db.get_state("paused", "0") != "1":
+            await weekly(db, orch.bot)
+
+    scheduler.add_job(stock_advice, "cron", day_of_week="sun", hour=11, minute=0,
+                      id="stock_advice", replace_existing=True, coalesce=True)
+
+    async def school_reminders() -> None:
+        from .handlers.school import reminders
+        if await db.get_state("paused", "0") != "1":
+            await reminders(db, orch.bot)
+
+    scheduler.add_job(school_reminders, "cron", hour=19, minute=0,
+                      id="school_reminders", replace_existing=True, coalesce=True)
+
+    async def nightly_backup() -> None:
+        copy = await db.backup(settings.data_path / "backups" / "daily")
+        log.info("database copy: %s, %d KB", copy.name, copy.stat().st_size // 1024)
+
+    scheduler.add_job(nightly_backup, "cron", hour=4, minute=30, id="nightly_backup",
+                      replace_existing=True, coalesce=True, misfire_grace_time=3600)
     return scheduler

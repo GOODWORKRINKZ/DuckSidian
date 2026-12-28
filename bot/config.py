@@ -121,6 +121,19 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     telegram_bot_token: str
+    stock_webapp_url: str = ""
+    school_import_url: str = ""
+
+    @field_validator("school_import_url")
+    @classmethod
+    def _school_url(cls, value: str) -> str:
+        from urllib.parse import urlsplit
+        url = urlsplit(value)
+        if value and (url.scheme != "https" or not url.hostname or url.username is not None
+                      or url.path != "/school/import" or url.query or url.fragment):
+            raise ValueError("SCHOOL_IMPORT_URL должен иметь вид https://example.org/school/import")
+        return value
+
     # Первичный чат (backward compat). Используется, если TELEGRAM_CHATS пуст.
     telegram_chat_id: int
     telegram_topic_id: int | None = None
@@ -194,6 +207,13 @@ class Settings(BaseSettings):
     minimax_tts_speed: float = 1.0
     minimax_tts_language_boost: str = "Russian"
     minimax_image_model: str = "image-01"
+    # Опись мастерской: модель, которая узнаёт предмет на фото (ключ QWEN_API_KEY).
+    # Пусто — сразу запасная minimax_vision_model.
+    capture_vision_model: str = "qwen4-max"
+    # HTTPS-порт для телефона с Duck Capture в домашней сети. 0 — выключить.
+    capture_port: int = 8443
+    # Адрес этого компьютера в домашней сети. Пусто — определить самому.
+    capture_host: str = ""
     # Голосовые ответы в личке: auto — отвечать голосом, если пользователь прислал голос;
     # on — всегда; off — никогда. Переключается per-user командой /voice.
     personal_voice_reply: str = "auto"

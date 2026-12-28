@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import uuid
 from datetime import datetime, timezone
+from html import escape as _esc
 from pathlib import Path
+from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramRetryAfter
@@ -329,6 +332,7 @@ async def _reply_html(msg: Message, markdown_text: str) -> list[int]:
 
     Устойчив к:
     - удалённому исходному сообщению (msg.reply → падает в msg.answer);
+    - удалённой теме (ответ уходит в общий чат с пометкой);
     - кратковременным сетевым проблемам (ретрай 3х).
     Если всё равно не отправилось — логируем весь текст (чтобы не терять
     результат долгих агентных прогонов).
@@ -338,21 +342,33 @@ async def _reply_html(msg: Message, markdown_text: str) -> list[int]:
     html_text = md_to_tg_html(markdown_text or "(пусто)", tg_chat_id=msg.chat.id)
     chunks = split_tg_chunks(html_text)
 
+    homeless = False      # тему удалили, пока агент работал
+
     async def _send_chunk(chunk: str, use_reply: bool) -> "Message | None":
-        backoffs = [0, 2, 5]
+        nonlocal homeless
+        backoffs = [0, 0, 0, 2, 5]
         for i, delay in enumerate(backoffs):
             if delay:
                 await asyncio.sleep(delay)
             try:
+                if homeless:
+                    return await msg.bot.send_message(msg.chat.id, chunk, parse_mode="HTML")
                 if use_reply:
                     return await msg.reply(chunk, parse_mode="HTML")
                 else:
                     return await msg.answer(chunk, parse_mode="HTML")
             except TelegramBadRequest as exc:
-                # Исходное сообщение удалили — переключаемся на answer.
-                if use_reply and "reply" in str(exc).lower():
+                # Исходное сообщение удалили — переключаемся на answer. Telegram пишет и
+                # «reply message not found», и «message to be replied not found».
+                if use_reply and "repl" in str(exc).lower():
                     log.warning("reply target gone, falling back to answer: %s", exc)
                     use_reply = False
+                    continue
+                if not homeless and "thread not found" in str(exc).lower():
+                    log.warning("topic is gone, answering in the main chat: %s", exc)
+                    homeless = True
+                    if len(chunk) < 4000:
+                        chunk = "<i>Тему удалили, поэтому отвечаю здесь.</i>\n\n" + chunk
                     continue
                 log.error("send chunk failed (BadRequest): %s", exc)
                 return None
@@ -372,6 +388,19 @@ async def _reply_html(msg: Message, markdown_text: str) -> list[int]:
         # После первого успеха или фолбэка — остальные чанки простыми answer.
         use_reply = False
     return sent_ids
+
+
+def dispute_card(dispute, left: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Вопрос из очереди /resolve. В кнопке номер варианта: сам текст не влезает в 64 байта Telegram."""
+    options = json.loads(dispute["options"] or "[]")
+    text = f"❓ <b>Спорный вопрос #{dispute['id']}</b> (осталось: {left})\n\n{_esc(dispute['question'])}"
+    if dispute["context"]:
+        text += f"\n\n<i>{_esc(dispute['context'][:600])}</i>"
+    text += "\n\nНажми вариант или ответь на это сообщение своими словами."
+    rows = [[InlineKeyboardButton(text=option[:64], callback_data=f"resolve_ans:{dispute['id']}:{index}")]
+            for index, option in enumerate(options[:8])]
+    rows.append([InlineKeyboardButton(text="⏹ Стоп", callback_data="resolve_stop")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 HELP_TEXT = (
@@ -668,7 +697,6 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
             mark = emoji.get(it["status"], "⚪️")
             upd = f" <i>upd {it['updated']}</i>" if it["updated"] else ""
             src = f" · src={it['sources']}" if it["sources"] not in ("", "0") else ""
-            from html import escape as _esc
             summary = _esc(it["summary"]) if it["summary"] else ""
             lines.append(
                 f"{mark} <b>{_esc(it['name'])}</b>{upd}{src}\n {summary}"
@@ -720,7 +748,7 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
         except Exception as exc:  # noqa: BLE001
             log.warning("/note db.save_message failed: %s", exc)
             await msg.reply(
-                f"⚠️ Нота записана в <code>{rel}</code>, но в DB не сохранилась: {exc}",
+                f"⚠️ Нота записана в <code>{rel}</code>, но в DB не сохранилась: {_esc(str(exc))}",
                 parse_mode="HTML",
             )
             return
@@ -739,7 +767,6 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
             return
         lines = [ln for ln in content.splitlines() if ln.startswith("## [")]
         tail = "\n".join(lines[-10:]) or "(лог пуст)"
-        from html import escape as _esc
         await msg.reply(f"<pre>{_esc(tail)}</pre>", parse_mode="HTML")
 
     @router.message(Command("build"))
@@ -774,7 +801,7 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
             cfg = _chat_for_msg(msg) or chats[0]
             chats = [cfg]
         status_msg = await msg.reply(
-            f"⏳ build-entity <b>{entity_name}</b>…",
+            f"⏳ build-entity <b>{_esc(entity_name)}</b>…",
             parse_mode="HTML",
         )
         results = []
@@ -829,7 +856,7 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
             cfg = _chat_for_msg(msg) or chats[0]
             chats = [cfg]
         status_msg = await msg.reply(
-            f"⏳ merge-entity: <b>{alias}</b> → <b>{canonical}</b>…",
+            f"⏳ merge-entity: <b>{_esc(alias)}</b> → <b>{_esc(canonical)}</b>…",
             parse_mode="HTML",
         )
         results = []
@@ -1027,56 +1054,24 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
         """Достать следующий спорный вопрос и отправить в чат."""
         dispute = await db.get_oldest_dispute()
         if not dispute:
-            kb = None
-            await orch.bot.send_message(
-                chat_id,
-                "✅ Все спорные вопросы разрешены!",
-                message_thread_id=thread_id,
-                reply_markup=kb,
-            )
+            await orch.bot.send_message(chat_id, "✅ Все спорные вопросы разрешены!", message_thread_id=thread_id)
             _resolve_active.pop(chat_id, None)
             return
-
-        import json as _json
-        options: list[str] | None = None
-        if dispute["options"]:
-            try:
-                options = _json.loads(dispute["options"])
-            except Exception:
-                pass
-
-        count = await db.count_pending_disputes()
-        header = f"❓ <b>Спорный вопрос #{dispute['id']}</b> (осталось: {count})\n\n"
-        body = dispute["question"]
-        if dispute["context"]:
-            body += f"\n\n<i>{dispute['context'][:600]}</i>"
-
-        # Inline-кнопки: варианты ответа (если есть) + Стоп
-        buttons: list[list[InlineKeyboardButton]] = []
-        if options:
-            row = [
-                InlineKeyboardButton(
-                    text=opt,
-                    callback_data=f"resolve_ans:{dispute['id']}:{opt[:50]}",
-                )
-                for opt in options[:4]
-            ]
-            # Разбиваем по 2 кнопки в ряд
-            for i in range(0, len(row), 2):
-                buttons.append(row[i : i + 2])
-        buttons.append(
-            [InlineKeyboardButton(text="⏹ Стоп", callback_data="resolve_stop")]
-        )
-        kb = InlineKeyboardMarkup(inline_keyboard=buttons)
-
-        sent = await orch.bot.send_message(
-            chat_id,
-            header + body,
-            parse_mode="HTML",
-            message_thread_id=thread_id,
-            reply_markup=kb,
-        )
+        text, kb = dispute_card(dispute, await db.count_pending_disputes())
+        sent = await orch.bot.send_message(chat_id, text, parse_mode="HTML", message_thread_id=thread_id, reply_markup=kb)
         _resolve_active[chat_id] = (dispute["id"], sent.message_id)
+
+    _deciding = asyncio.Lock()      # страницы wiki общие, решения вносим по одному
+
+    async def _settle_dispute(dispute: Any, answer: str, msg: Message) -> None:
+        """Сохранить ответ, сразу показать следующий вопрос, а решение внести в wiki."""
+        if not await db.answer_dispute(dispute["id"], answer):
+            return
+        status = await msg.answer(f"✅ <b>#{dispute['id']}</b> → {_esc(answer)}\n<i>Вношу в wiki…</i>", parse_mode="HTML")
+        await _post_next_dispute(msg.chat.id, msg.message_thread_id)
+        async with _deciding:
+            outcome = await orch.apply_decision(dispute, answer, _chat_for_msg(msg))
+        await _reply_html(status, outcome)
 
     @router.message(Command("resolve"))
     async def cmd_resolve(msg: Message) -> None:
@@ -1113,21 +1108,18 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
             await cb.answer("bad data")
             return
         dispute_id = int(parts[1])
-        answer = parts[2]
-
+        dispute = await db.get_dispute(dispute_id)
+        options = json.loads(dispute["options"] or "[]") if dispute else []
         active = _resolve_active.get(chat_id)
-        if active and active[0] != dispute_id:
+        if active and active[0] != dispute_id or not parts[2].isdigit() or int(parts[2]) >= len(options):
             await cb.answer("Устаревшая кнопка", show_alert=False)
             return
-
-        await db.answer_dispute(dispute_id, answer)
         try:
             await cb.message.edit_reply_markup(reply_markup=None)
         except Exception:  # noqa: BLE001
             pass
-        await cb.answer(f"✅ Ответ: {answer}")
-        await cb.message.answer(f"✅ <b>#{dispute_id}</b> → {answer}", parse_mode="HTML")
-        await _post_next_dispute(chat_id, cb.message.message_thread_id)
+        await cb.answer("Записал")
+        await _settle_dispute(dispute, options[int(parts[2])], cb.message)
 
     @router.message(lambda msg: bool(
         msg.reply_to_message
@@ -1143,10 +1135,9 @@ def setup(db: DB, wiki: Wiki, orch: Orchestrator) -> Router:
         active = _resolve_active.get(chat_id)
         if not active:
             return
-        dispute_id, _ = active
-        await db.answer_dispute(dispute_id, answer)
-        await msg.reply(f"✅ <b>#{dispute_id}</b> → {answer}", parse_mode="HTML")
-        await _post_next_dispute(chat_id, msg.message_thread_id)
+        dispute = await db.get_dispute(active[0])
+        if dispute:
+            await _settle_dispute(dispute, answer, msg)
 
     @router.callback_query(F.data.startswith("qsave:"))
     async def cb_save_query(cb: CallbackQuery) -> None:

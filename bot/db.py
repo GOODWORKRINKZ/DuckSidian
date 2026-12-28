@@ -55,6 +55,114 @@ CREATE TABLE IF NOT EXISTS state (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS school_books (
+    bid TEXT PRIMARY KEY,
+    scope TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS school_children (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bid TEXT NOT NULL,
+    student TEXT NOT NULL,
+    name TEXT NOT NULL,
+    imported TEXT NOT NULL,
+    UNIQUE(bid, student)
+);
+CREATE TABLE IF NOT EXISTS school_entries (
+    child INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    day TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    value TEXT NOT NULL,
+    note TEXT NOT NULL,
+    absence TEXT NOT NULL,
+    version TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    scale TEXT NOT NULL,
+    PRIMARY KEY (child, kind, key)
+);
+CREATE TABLE IF NOT EXISTS school_preferences (
+    bid TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    topic INTEGER NOT NULL,
+    child INTEGER,
+    remind INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bid, user_id)
+);
+CREATE TABLE IF NOT EXISTS school_uploads (
+    token TEXT PRIMARY KEY,
+    bid TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    topic INTEGER NOT NULL,
+    file_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    audience TEXT NOT NULL,
+    expires INTEGER NOT NULL,
+    UNIQUE (bid, user_id, topic)
+);
+
+CREATE TABLE IF NOT EXISTS stock_catalogs (
+    sid TEXT PRIMARY KEY,
+    scope TEXT NOT NULL UNIQUE,
+    data TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS stock_actions (
+    token TEXT PRIMARY KEY,
+    sid TEXT NOT NULL,
+    author INTEGER NOT NULL,
+    site TEXT NOT NULL,
+    batch TEXT NOT NULL,
+    preview TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished TEXT,
+    undo TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_stock_actions
+    ON stock_actions(sid, author, status, created);
+CREATE TABLE IF NOT EXISTS stock_preferences (
+    sid TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    topic INTEGER NOT NULL,
+    site TEXT NOT NULL,
+    digest INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (sid, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS capture_devices (
+    digest TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    topic INTEGER NOT NULL,
+    sid TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    seen TEXT
+);
+CREATE TABLE IF NOT EXISTS capture_frames (
+    id TEXT PRIMARY KEY,
+    sid TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    topic INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    spread INTEGER NOT NULL DEFAULT 0,
+    words TEXT NOT NULL DEFAULT '',
+    audio INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    cards TEXT NOT NULL DEFAULT '[]',
+    problem TEXT NOT NULL DEFAULT '',
+    token TEXT NOT NULL DEFAULT '',
+    message INTEGER NOT NULL DEFAULT 0,
+    reply INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    due REAL NOT NULL DEFAULT 0,
+    rev INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_capture_frames ON capture_frames(sid, user_id, rev);
+
 CREATE TABLE IF NOT EXISTS disputes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     question TEXT NOT NULL,
@@ -112,6 +220,19 @@ class DB:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
+    async def backup(self, folder: Path, keep: int = 14) -> Path:
+        """Целая копия работающей базы. Опись вещей и дневники больше нигде не лежат."""
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = folder / f"bot-{datetime.now():%Y-%m-%d}.sqlite3"
+        part = target.with_suffix(".part")
+        part.unlink(missing_ok=True)
+        async with aiosqlite.connect(self.path) as db, aiosqlite.connect(part) as copy:
+            await db.backup(copy)
+        part.replace(target)
+        for old in sorted(folder.glob("bot-*.sqlite3"))[:-keep]:
+            old.unlink()
+        return target
+
     async def init(self) -> None:
         async with aiosqlite.connect(self.path) as db:
             await db.executescript(SCHEMA)
@@ -124,6 +245,11 @@ class DB:
                     await db.commit()
                 except Exception:  # noqa: BLE001
                     pass  # колонка уже существует
+            # Migration: отмена подтверждённых изменений склада
+            columns = {row[1] for row in await db.execute_fetchall("PRAGMA table_info(stock_actions)")}
+            if "undo" not in columns:
+                await db.execute("ALTER TABLE stock_actions ADD COLUMN undo TEXT NOT NULL DEFAULT ''")
+                await db.commit()
             # Migration: создать таблицу disputes если она не создана через SCHEMA
             # (для уже существующих БД без неё)
             await db.execute(
@@ -445,6 +571,11 @@ class DB:
             ) as cur:
                 return await cur.fetchone()
 
+    async def get_dispute(self, dispute_id: int) -> aiosqlite.Row | None:
+        async with self.conn() as db:
+            async with db.execute("SELECT * FROM disputes WHERE id=?", (dispute_id,)) as cur:
+                return await cur.fetchone()
+
     async def count_pending_disputes(self) -> int:
         async with self.conn() as db:
             async with db.execute(
@@ -453,13 +584,15 @@ class DB:
                 row = await cur.fetchone()
                 return row[0] if row else 0
 
-    async def answer_dispute(self, dispute_id: int, answer: str) -> None:
+    async def answer_dispute(self, dispute_id: int, answer: str) -> bool:
+        """False — на вопрос уже ответили (кнопку нажали дважды или вдвоём)."""
         async with self.conn() as db:
-            await db.execute(
-                """UPDATE disputes SET answer=?, answered_at=? WHERE id=?""",
+            cur = await db.execute(
+                """UPDATE disputes SET answer=?, answered_at=? WHERE id=? AND answer IS NULL""",
                 (answer, datetime.now(timezone.utc).isoformat(), dispute_id),
             )
             await db.commit()
+            return cur.rowcount > 0
 
     # --- private mode: allowlist (хранится в state как JSON-список) ---
 
@@ -551,6 +684,7 @@ class DB:
 
     async def delete_workspace(self, chat_id: int, topic_id: int) -> None:
         async with self.conn() as db:
+            await db.execute("DELETE FROM school_uploads WHERE user_id=? AND topic=?", (chat_id, topic_id))
             await db.execute(
                 "DELETE FROM workspaces WHERE chat_id=? AND topic_id=?", (chat_id, topic_id)
             )
@@ -678,6 +812,11 @@ class DB:
         """Убрать участника и отвязать его темы от общего vault (владельца убрать нельзя)."""
         async with self.conn() as db:
             await db.execute("DELETE FROM shared_members WHERE slug=? AND user_id=?", (slug, user_id))
+            await db.execute("DELETE FROM school_uploads WHERE bid IN (SELECT bid FROM school_books WHERE scope=?)",
+                             ("shared/" + slug,))
+            await db.execute(
+                """DELETE FROM school_preferences WHERE user_id=? AND bid IN
+                   (SELECT bid FROM school_books WHERE scope=?)""", (user_id, "shared/" + slug))
             await db.execute(
                 "UPDATE workspaces SET project_slug=NULL WHERE chat_id=? AND project_slug=?",
                 (user_id, "shared/" + slug),

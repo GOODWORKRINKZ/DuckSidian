@@ -37,9 +37,7 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    KeyboardButton,
     Message,
-    ReplyKeyboardMarkup,
 )
 
 from ..agent.deepseek import ModerationRejected
@@ -58,6 +56,23 @@ from ..media_refs import split_voice_block, strip_images_block
 from ..forwards import Bundler, bundle_text, forward_header as _forward_header  # noqa: F401  (тесты импортируют _forward_header отсюда)
 from ..orchestrator import Orchestrator, strip_footers
 from ..skills import load_skills, match_command
+from ..storage.agent import StockTurn
+from ..school import store as school_store
+from ..storage.store import Stock, scope_for
+from . import capture, menu, school, stock_flow, storage
+from .menu import (
+    BTN_ADMIN,
+    BTN_ART,
+    BTN_HELP,
+    BTN_MORE,
+    BTN_PROJ,
+    BTN_SCHOOL,
+    BTN_SPACE,
+    BTN_STOCK,
+    BTN_VOICE,
+    BTN_WS,
+    MENU_BUTTONS,
+)
 from ..personal import (
     ARTIFACT_KINDS,
     SHARED_PREFIX,
@@ -68,6 +83,7 @@ from ..personal import (
     convert_workspace_to_shared,
     describe_space,
     discard_staged_workspace,
+    project_slug,
     shared_slug_of,
     slugify,
     stage_workspace_for_user,
@@ -105,55 +121,8 @@ _IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 _VID_EXTS = {".mp4", ".mov", ".avi", ".mkv"}
 _TTS_REPLY_MAX_CHARS = 1500
 
-HELP_TEXT = (
-    "<b>DuckSidian — личный режим</b>\n\n"
-    "Просто пиши или говори голосом — я веду твоё личное пространство:\n"
-    "• мысли, идеи, статусы по проектам → записываю в заметки/проекты;\n"
-    "• «посмотри / проверь / найди / сравни …» → ищу в твоих данных, в wiki "
-    "команды и в интернете, собираю подборку с источниками;\n"
-    "• «покажи / удали / отправь в чат / нарисуй …» → управляю артефактами, рисую.\n\n"
-    "<b>Воркспейсы</b> — создай тему (topic) в этом чате: тема = проект. "
-    "Всё, что пишешь в теме, ложится в её страницу проекта. "
-    "/ws — текущий воркспейс, /ws new &lt;имя&gt; — создать, /ws list — все, "
-    "/ws default — куда класть сообщения вне тем.\n\n"
-    "<b>Команды</b>\n"
-    "/ask &lt;вопрос&gt; — вопрос к твоему личному vault\n"
-    "/note &lt;текст&gt; — быстрая заметка без агента\n"
-    "/search &lt;строка&gt; — поиск по личному vault\n"
-    "/projects — твои проекты\n"
-    "/list [projects|notes|ideas|research|files] — список артефактов\n"
-    "/show &lt;№|имя|путь&gt; — показать артефакт\n"
-    "/share &lt;№|имя|путь&gt; [чат] [комментарий] — отправить в групповой чат\n"
-    "/share (реплаем на мой ответ) [чат] — поделиться ответом\n"
-    "/del &lt;№|имя|путь&gt; — удалить артефакт\n"
-    "/say &lt;текст&gt; (или реплаем) — озвучить голосом\n"
-    "/voice on|off|auto — голосовые ответы; /voice set &lt;voice_id&gt;; /voices — список (/voices English, /voices legacy — старые голоса MiniMax)\n"
-    "/imagine &lt;описание&gt; [16:9] — сгенерировать картинку\n"
-    "/space — что лежит в пространстве · /log — операции · /chats — куда шарить\n"
-    "/stop [all] — остановить текущий запрос и снять очередь (all — во всех темах) · "
-    "/skills — скилы (/grill, /tidy, /interview, /workspace-setup, /make-skill, /logo)\n"
-    "/ws prompt [текст] — инструкция воркспейса: как агент ведёт эту тему (он закрепляет её сам, "
-    "когда просишь «всегда…/больше не…»)\n"
-    "/login1688 — вход в 1688 по QR для поиска поставщиков <i>(admin)</i>\n"
-    "/model — модель LLM <i>(admin)</i> · /allow /deny /users — доступ <i>(admin)</i>\n"
-)
-
-# ---- постоянное меню (reply keyboard)
-BTN_WS, BTN_ART, BTN_PROJ, BTN_SPACE = "📌 Воркспейсы", "📂 Артефакты", "📁 Проекты", "📊 Пространство"
-BTN_VOICE, BTN_HELP, BTN_ADMIN = "🎙 Голос", "❓ Помощь", "🛡 Админ"
-MENU_BUTTONS = {BTN_WS, BTN_ART, BTN_PROJ, BTN_SPACE, BTN_VOICE, BTN_HELP, BTN_ADMIN}
-
-
-def _menu_kb(admin: bool) -> ReplyKeyboardMarkup:
-    rows = [
-        [KeyboardButton(text=BTN_WS), KeyboardButton(text=BTN_ART)],
-        [KeyboardButton(text=BTN_PROJ), KeyboardButton(text=BTN_SPACE)],
-        [KeyboardButton(text=BTN_VOICE), KeyboardButton(text=BTN_HELP)],
-    ]
-    if admin:
-        rows.append([KeyboardButton(text=BTN_ADMIN)])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True,
-                               input_field_placeholder="Пиши или говори — я запишу / найду")
+# Старые имена оставлены: на них ссылаются обработчики ниже и тесты.
+_menu_kb = menu.keyboard
 
 
 # user_id → что ждём следующим сообщением ("ws_name")
@@ -938,6 +907,10 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             except Exception as exc:  # noqa: BLE001
                 return f"ERROR: не удалось перенести проект в общий vault: {exc}"
             async with db.conn() as conn:
+                await conn.execute("UPDATE stock_catalogs SET scope=? WHERE scope=?",
+                                   (SHARED_PREFIX + sslug, scope_for(space.user_id, sslug)))
+                await conn.execute("UPDATE school_books SET scope=? WHERE scope=?",
+                                   (SHARED_PREFIX + sslug, scope_for(space.user_id, sslug)))
                 await conn.execute("UPDATE workspaces SET project_slug=? WHERE chat_id=? AND topic_id=?",
                                    (SHARED_PREFIX + sslug, space.user_id, tid))
                 await conn.commit()
@@ -1064,7 +1037,7 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             pass
         return True, f"тема «{name}» создана", topic.message_thread_id
 
-    async def _create_workspace(space: PersonalSpace, chat_id: int, name: str) -> tuple[bool, str, int | None]:
+    async def _create_workspace(space: PersonalSpace, chat_id: int, name: str, *, greet=True) -> tuple[bool, str, int | None]:
         """Создать тему в личке + проект. Возвращает (ok, текст, thread_id)."""
         name = (name or "").strip()[:128]
         if not name:
@@ -1078,11 +1051,14 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             ), None
         slug = space.ensure_project(name)
         await db.upsert_workspace(chat_id, topic.message_thread_id, name, slug)
+        if not greet:
+            return True, name, topic.message_thread_id
         try:
             await bot.send_message(
                 chat_id,
                 f"📌 Воркспейс <b>{_esc(name)}</b> → <code>wiki/projects/{_esc(slug)}.md</code>.\n"
-                "Пиши сюда всё по этому проекту — я буду вести его страницу.",
+                "Пиши сюда всё по этому проекту — я буду вести его страницу.\n"
+                "📦 Для учёта вещей открой /stock и выбери мастерскую, дом или другую зону.",
                 message_thread_id=topic.message_thread_id, parse_mode="HTML",
             )
         except Exception as exc:  # noqa: BLE001
@@ -1287,7 +1263,7 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             await msg.reply(
                 f"⛔ «{_esc(str(ws.get('name') if ws else sslug))}» — чужой совместный воркспейс{owner}, "
                 "у тебя нет доступа. Попроси владельца пригласить тебя или привяжи тему к своему "
-                "проекту: /ws <имя>.",
+                "проекту: <code>/ws название</code>.",
                 parse_mode="HTML",
             )
         except Exception:  # noqa: BLE001
@@ -1297,12 +1273,17 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
     async def _bind_workspace(space: PersonalSpace, chat_id: int, tid: int, name: str) -> str:
         """Привязать тему к проекту (создать страницу при необходимости). Возвращает slug."""
         name = (name or "").strip()[:128] or f"topic-{tid}"
-        slug = space.ensure_project(name)
-        await db.upsert_workspace(chat_id, tid, name, slug)
-        async with db.conn() as conn:
-            await conn.execute("UPDATE workspaces SET project_slug=? WHERE chat_id=? AND topic_id=?",
-                               (slug, chat_id, tid))
-            await conn.commit()
+        # У школьной темы сохраняем проект, дневник и роли при изменении заголовка.
+        if await school_store.linked(db, chat_id, tid):
+            await db.upsert_workspace(chat_id, tid, name, None)
+            slug = (await db.get_workspace(chat_id, tid))["project_slug"]
+        else:
+            slug = space.ensure_project(name)
+            await db.upsert_workspace(chat_id, tid, name, slug)
+            async with db.conn() as conn:
+                await conn.execute("UPDATE workspaces SET project_slug=? WHERE chat_id=? AND topic_id=?",
+                                   (slug, chat_id, tid))
+                await conn.commit()
         try:
             await bot.edit_forum_topic(chat_id=chat_id, message_thread_id=tid, name=name)
         except Exception as exc:  # noqa: BLE001
@@ -1763,10 +1744,25 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
 
     # ------------------------------------------------------------- commands
 
+    async def _fresh_menu(msg: Message, uid: int, text: str, *, force: bool = False) -> None:
+        """Нижние кнопки меняются только вместе с новым сообщением. Обновляем каждому один раз."""
+        key = f"menu_{uid}"
+        if not force and await db.get_state(key, "") == menu.VERSION:
+            return
+        await db.set_state(key, menu.VERSION)
+        await msg.answer(text, reply_markup=_menu_kb(is_admin(uid)))
+
     @router.message(Command("start", "help"))
     async def cmd_help(msg: Message, command: CommandObject) -> None:
         uid = msg.from_user.id if msg.from_user else None
         arg = (command.args or "").strip()
+        if arg.startswith("st_") and await is_private_allowed(db, uid):
+            await storage.open_link(msg, db, uid, arg)
+            return
+        if arg == "capture" and await is_private_allowed(db, uid):
+            # Кнопка «Открыть бота» в приложении: сразу код подключения.
+            await capture.app(msg, db, _thread_id(msg))
+            return
         if arg.startswith("lnk_") and await is_private_allowed(db, uid):
             # deep-link «открыть страницу» из ответа бота
             raw = await db.get_state(arg, "")
@@ -1795,7 +1791,10 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             )
             return
         orch.personal_space(uid, _display_name(msg))  # type: ignore[arg-type]
-        await msg.reply(HELP_TEXT, parse_mode="HTML", reply_markup=_menu_kb(is_admin(uid)))
+        if command.command == "start":
+            await _fresh_menu(msg, uid, "Кнопки внизу 👇", force=True)
+        text, kb = menu.help_view()
+        await msg.reply(text, parse_mode="HTML", reply_markup=kb)
         await _ensure_inbox_topic(msg.chat.id)
 
     @router.message(Command("menu"))
@@ -1803,7 +1802,7 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         space = await _guard(msg)
         if not space:
             return
-        await msg.reply("Меню внизу 👇", reply_markup=_menu_kb(is_admin(space.user_id)))
+        await _fresh_menu(msg, space.user_id, "Меню внизу 👇", force=True)
 
     @router.message(Command("model"))
     async def cmd_model(msg: Message, command: CommandObject) -> None:
@@ -1920,6 +1919,114 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         await msg.reply(f"✅ По умолчанию — <b>{_esc(row['name'])}</b>: сообщения вне тем-воркспейсов "
                         "пойдут туда (ответ придёт с пометкой 📌).", parse_mode="HTML")
 
+    @router.message(Command("workshop"))
+    async def cmd_workshop(msg: Message) -> None:
+        space = await _guard(msg)
+        if not space:
+            return
+        topics = await db.list_workspaces(space.user_id)
+        slug = project_slug("Мастерская")
+        tid = next((w["topic_id"] for w in topics
+                    if (w["project_slug"] or "").casefold() == slug.casefold()), None)
+        if not tid:
+            ok, reason, tid = await _create_workspace(space, space.user_id, "Мастерская")
+            if not ok:
+                await msg.reply(reason, parse_mode=None)
+                return
+        stock = await Stock.open(db, space.user_id, tid, create=True)
+        workshop = next((n for n in stock.catalog.nodes.values() if n.profile == "workshop"), None)
+        if workshop:
+            if stock.site != workshop.code:
+                await stock.select(workshop.code)
+        else:
+            await stock.select(profile="workshop")
+        if tid != _thread_id(msg):
+            actions = [[("📦 Открыть мастерскую", "home"), ("📷 С чего начать", "help")]]
+            if settings.stock_webapp_url:
+                actions.insert(0, [("🗺 Карта и редактор полок", "map")])
+            await bot.send_message(space.user_id, "🔧 Мастерская · присылай фото и размеры сюда.\n\n"
+                                   + storage.SAMPLES["workshop"] + "\n\n/stock — меню и поиск. "
+                                   "Советы по перестановке можно отключить в меню.",
+                                   message_thread_id=tid, reply_markup=storage.keyboard(stock, actions))
+            await msg.reply("Мастерская готова. Продолжим в теме «Мастерская».")
+        else:
+            await storage.dashboard(msg, stock)
+
+    async def _open_school(msg: Message, space: PersonalSpace, args: str = ""):
+        uid, tid = space.user_id, _thread_id(msg)
+        bid = await school_store.linked(db, uid, tid)
+        if bid:
+            await school.command(msg, db, tid, args, expected=bid)
+            return
+        if msg.document or args not in ("", "here", "здесь"):
+            await msg.reply("Сначала открой /school. Файлы и команды с параметрами отправляй в тему дневника.")
+            return
+        if args:
+            ws = await db.get_workspace(uid, tid) if tid else None
+            if not ws or not ws["project_slug"]:
+                await msg.reply("Привяжи тему к проекту через /ws или создай дневник через /school.")
+                return
+            slug = shared_slug_of(ws["project_slug"])
+            if slug and await db.shared_role(slug, uid) != "owner":
+                await msg.reply("Подключить дневник к общей теме может владелец.")
+                return
+        else:
+            books = await school_store.workspaces(db, uid)
+            if len(books) > 1:
+                await msg.reply("Открой /school в нужной теме — " + ", ".join(w["name"] for w in books)[:500])
+                return
+            if books:
+                tid = books[0]["topic_id"]
+                bid = books[0]["bid"]
+            else:
+                if any(w["project_slug"] == project_slug("Школа") for w in await db.list_workspaces(uid)):
+                    await msg.reply("Тема «Школа» уже есть. В ней введи /school здесь, чтобы включить "
+                                    "школьный режим для текстовых сообщений.")
+                    return
+                ok, reason, tid = await _create_workspace(space, uid, "Школа", greet=False)
+                if not ok:
+                    await msg.reply(reason, parse_mode=None)
+                    return
+        await school.command(msg, db, tid, expected=bid)
+        if tid != _thread_id(msg):
+            await msg.reply("Открыл дневник в отдельной теме. Продолжим там.")
+
+    @router.message(Command("school"))
+    async def cmd_school(msg: Message, command: CommandObject):
+        space = await _guard(msg)
+        if space:
+            await _open_school(msg, space, (command.args or "").strip())
+
+    @router.callback_query(F.data.startswith("sc:"))
+    async def cb_school(cb: CallbackQuery):
+        await school.callback(cb, db)
+
+    @router.message(Command("capture"))
+    async def cmd_capture(msg: Message) -> None:
+        if await _guard(msg):
+            await capture.app(msg, db, _thread_id(msg))
+
+    @router.message(Command("stock", "inventory"))
+    async def cmd_stock(msg: Message, command: CommandObject) -> None:
+        if await _guard(msg):
+            await storage.command(msg, db, _thread_id(msg), (command.args or "").strip())
+
+    @router.message(Command("map"))
+    async def cmd_stock_map(msg: Message) -> None:
+        if await _guard(msg):
+            await storage.open_map(msg, db, _thread_id(msg))
+
+    @router.message(F.web_app_data)
+    async def on_stock_map(msg: Message) -> None:
+        await storage.receive_map(msg, db, _thread_id(msg))
+
+    @router.callback_query(F.data.startswith("st:"))
+    async def cb_stock(cb: CallbackQuery) -> None:
+        if not await is_private_allowed(db, cb.from_user.id) or cb.message.chat.id != cb.from_user.id:
+            await cb.answer("Доступ закрыт", show_alert=True)
+            return
+        await storage.callback(cb, db)
+
     @router.message(Command("ws", "workspace"))
     async def cmd_ws(msg: Message, command: CommandObject) -> None:
         space = await _guard(msg)
@@ -1993,8 +2100,11 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
                     [InlineKeyboardButton(text="🤝 Совместно (одна вкладка)", callback_data=f"pwsmode:{token}:coop")],
                     [InlineKeyboardButton(text="📸 Копия (снимок)", callback_data=f"pwsmode:{token}:copy")],
                 ])
+                school_note = ("\n🎒 <b>Совместно</b> откроет все школьные записи этого проекта. "
+                               "В копию они не входят.\n" if await school_store.linked(db, space.user_id, tid) else "")
                 await msg.reply(
                     f"Как поделиться «{_esc(ws['name'])}» с <code>{uid}</code>?\n"
+                    f"{school_note}"
                     "🤝 <b>Совместно</b> — проект переезжает в общий vault, у каждого своя тема, пишете в одни страницы.\n"
                     "📸 <b>Копия</b> — человек получит снимок и свою независимую копию.",
                     parse_mode="HTML", reply_markup=kb,
@@ -2114,14 +2224,15 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         pages = len(__import__("bot.personal", fromlist=["collect_workspace_pages"]).collect_workspace_pages(tspace, _ws_slug(ws)))
         coop = " · 🤝 совместный" if tspace.is_shared else ""
         await msg.reply(
-            f"📌 Воркспейс <b>{_esc(ws['name'])}</b>{coop} → <code>{_esc(_ws_path(ws))}</code>\n"
-            f"Связанных страниц: {pages}.\n"
-            "/ws <имя> — переименовать · /show " + _esc(_ws_slug(ws)) + " — страница проекта\n"
-            "/ws prompt [текст] — инструкция воркспейса (мастер-промпт: как агент ведёт эту тему) · "
-            "/ws share <чат> [topic] [комментарий] — выгрузить весь воркспейс "
-            "(topic = в отдельную тему группы с тем же именем) · /ws share @user — человеку "
-            "(снимок с кнопкой «принять») · /ws icon [эмодзи] — значок · "
-            "/ws members — участники совместного воркспейса, /ws kick <id|@user> — исключить (владелец).",
+            f"📌 Воркспейс <b>{_esc(ws['name'])}</b>{coop} · страниц: {pages}\n"
+            f"<code>{_esc(_ws_path(ws))}</code>\n\n"
+            f"<code>/show {_esc(_ws_slug(ws))}</code> — открыть страницу проекта\n"
+            "<code>/ws новое название</code> — переименовать\n"
+            "<code>/ws icon 🔧</code> — значок темы\n"
+            "<code>/ws prompt текст</code> — как агенту вести эту тему (без текста — показать)\n"
+            "<code>/ws share @имя</code> — поделиться с человеком\n"
+            "<code>/ws share чат topic</code> — выгрузить в группу; с topic — отдельной темой\n"
+            "<code>/ws members</code> — участники совместного; <code>/ws kick @имя</code> — исключить",
             parse_mode="HTML", reply_markup=_share_keyboard(token),
         )
 
@@ -2621,6 +2732,8 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
                 lines.append(f"• <code>{uid}</code> — .env")
         for uid in dyn:
             lines.append(f"• <code>{uid}</code> — через /allow")
+        if waiting := await db.count_pending_disputes():
+            lines += ["", f"❓ Агент ждёт ответа на вопросы: <b>{waiting}</b>. Разобрать: /resolve в групповом чате."]
         kb_rows: list[list[InlineKeyboardButton]] = []
         if reqs:
             lines += ["", f"<b>Ожидают подтверждения ({len(reqs)}):</b>"]
@@ -2651,7 +2764,11 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         if not space:
             return
         t = (msg.text or "").strip()
-        if t == BTN_WS:
+        if t == BTN_STOCK:
+            await storage.command(msg, db, _thread_id(msg), "")
+        elif t == BTN_SCHOOL:
+            await _open_school(msg, space)
+        elif t == BTN_WS:
             await _show_workspaces(msg)
         elif t == BTN_ART:
             arts = space.list_artifacts(limit=40)
@@ -2663,16 +2780,45 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         elif t == BTN_SPACE:
             await cmd_space(msg)
         elif t == BTN_VOICE:
-            await msg.reply(
-                f"🗣 Голосовые ответы: <b>{await _voice_mode(space.user_id)}</b>, голос "
-                f"<code>{_esc(await _voice_id(space.user_id))}</code>\n"
-                "auto — голосом на голосовые. /voices — выбрать голос, /say — озвучить текст.",
-                parse_mode="HTML", reply_markup=_voice_kb(),
-            )
-        elif t == BTN_HELP:
-            await msg.reply(HELP_TEXT, parse_mode="HTML", reply_markup=_menu_kb(is_admin(space.user_id)))
+            await _show_voice(msg, space)
+        elif t in (BTN_HELP, BTN_MORE):
+            text, kb = menu.help_view() if t == BTN_HELP else menu.more()
+            await msg.reply(text, parse_mode="HTML", reply_markup=kb)
         elif t == BTN_ADMIN:
             await _show_admin_panel(msg)
+        await _fresh_menu(msg, space.user_id, "Меню стало короче: редкое теперь в «⚙️ Ещё».")
+
+    async def _show_voice(msg: Message, space: PersonalSpace) -> None:
+        await msg.reply(
+            f"🗣 Голосовые ответы: <b>{await _voice_mode(space.user_id)}</b>, голос "
+            f"<code>{_esc(await _voice_id(space.user_id))}</code>\n"
+            "auto — голосом на голосовые. /voices — выбрать голос, /say — озвучить текст.",
+            parse_mode="HTML", reply_markup=_voice_kb(),
+        )
+
+    @router.callback_query(F.data.startswith("pmenu:"))
+    async def cb_menu(cb: CallbackQuery) -> None:
+        await cb.answer()
+        if not isinstance(cb.message, Message):
+            return
+        _, op, *rest = (cb.data or "").split(":")
+        if op == "help":
+            text, kb = menu.help_view(rest[0] if rest else "")
+            try:
+                await cb.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+            except TelegramBadRequest as exc:      # второе нажатие на тот же раздел
+                log.debug("menu: %s", exc)
+            return
+        # Сообщение с кнопками отправил бот. Обработчикам нужен тот, кто нажал.
+        msg = cb.message.model_copy(update={"from_user": cb.from_user}).as_(bot)
+        if op == "projects":
+            await cmd_projects(msg)
+        elif op == "space":
+            await cmd_space(msg)
+        elif op == "voice":
+            space = await _guard(msg)
+            if space:
+                await _show_voice(msg, space)
 
     @router.callback_query(F.data == "pwsnew")
     async def cb_ws_new(cb: CallbackQuery) -> None:
@@ -2905,6 +3051,34 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         if msg.forum_topic_closed or msg.forum_topic_reopened or msg.general_forum_topic_hidden \
                 or msg.general_forum_topic_unhidden:
             return
+        if (msg.document and (msg.document.file_name or "").lower().startswith("duck-capture-")
+                and (msg.document.file_name or "").lower().endswith(".zip")):
+            await capture.receive(msg, db, _thread_id(msg))
+            return
+        # Мастерская: фото с адресом или во время разбора, правка ответом на карточку и новая
+        # кассетница записываются сразу, без хода агента.
+        if (msg.photo or msg.document) and await capture.from_chat(msg, db, _thread_id(msg)):
+            return
+        if msg.reply_to_message and (msg.text or msg.voice) and await stock_flow.reply_edit(
+                msg, db, _thread_id(msg), hear=lambda: _transcribe_reply(msg, space)):
+            return
+        if msg.text and _thread_id(msg) and stock_flow.NEW_ORGANIZER.match(msg.text):
+            try:
+                in_stock = await Stock.open(db, msg.chat.id, _thread_id(msg))
+            except ValueError:      # тема без проекта или закрытый доступ — обычное сообщение
+                in_stock = None
+            if in_stock:
+                await storage.command(msg, db, _thread_id(msg), msg.text)
+                return
+        bid = await school_store.linked(db, space.user_id, _thread_id(msg))
+        if bid:
+            await school.chat(msg, db, orch, bid)
+            return
+        if ((msg.document and (msg.document.file_name or "").lower().startswith(("school.", "datamart.")))
+                or ("student_id" in (msg.text or "") and "obj_type" in msg.text)
+                or "/school/import#" in (msg.text or "")):
+            await msg.reply("Для дневника открой /school и отправь JSON-файл в его тему. Ссылку вводи в помощнике.")
+            return
         # Ответ на вопрос агента (ask_user) — реплаем на сообщение с id=N.
         qid = question_id_from_reply(msg)
         if qid > 0 and msg.text:
@@ -3116,6 +3290,9 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
         text = next((it.text for it in items if it.text), "")
         transcript = next((it.transcript for it in items if it.transcript), None)
         attached = [p for it in items for p in it.attached]
+        if ws and len(attached) == 1 and not text and not transcript:
+            if await storage.scan_label(msg, db, space, ws, attached[0]):
+                return
         has_media = any(it.has_media for it in items)
         spoke = any(it.spoke for it in items)
         full_text = items[-1].full_text
@@ -3164,6 +3341,19 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
                 log.warning("private: topic %s/%s is gone — skipping queued turn (msg %s)",
                             msg.chat.id, _thread_id(msg), msg.message_id)
                 return
+            stock_turn = None
+            if ws:
+                try:
+                    stock = await Stock.open(db, msg.chat.id, ws["topic_id"])
+                except ValueError as exc:
+                    await msg.reply(str(exc), parse_mode=None)
+                    return
+                if stock and stock.site:
+                    if stock.scope != scope_for(msg.chat.id, SHARED_PREFIX + ws["project_slug"]
+                                                 if space.is_shared else ws["project_slug"]):
+                        await msg.reply("Привязка темы изменилась. Открой /stock заново.")
+                        return
+                    stock_turn = StockTurn(stock, attached)
             history = await _history(msg, SHARED_PREFIX + ws["project_slug"] if space.is_shared and ws else None)
             if not has_media:
                 await _react(bot, msg, "👀")
@@ -3182,6 +3372,7 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
                 space, agent_text or "(без текста — см. вложение)",
                 message_id=msg.message_id, attached_media=attached, history=history,
                 workspace=ws, progress=progress,
+                stock_turn=stock_turn,
                 workspace_fn=_workspace_tool_fn(msg, pspace, space),
                 author_name=who, author_id=author_id, chat_id=msg.chat.id,
                 thread_id=_thread_id(msg),
@@ -3248,6 +3439,9 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             if routed_tid is not None and ws_name:
                 answer = f"📌 {ws_name} (воркспейс по умолчанию)\n\n{answer}"
             await _send_agent_answer(msg, space, answer, title_hint=title_hint, ws_name=ws_name, voice=voice)
+            if stock_turn:
+                for draft_id, _ in stock_turn.drafts:
+                    await storage.show_draft(msg, stock_turn.stock, draft_id)
             await notice.finish(_strip_images_block(split_voice_block(answer)[0])[0])
 
         qe = QueuedEntry(asyncio.current_task(), msg.chat.id, _thread_id(msg), author_id)

@@ -8,10 +8,13 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import AnswerCallbackQuery
 from aiogram.types import (
     BotCommand,
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
     Update,
 )
 from aiohttp import web
@@ -19,9 +22,11 @@ from aiohttp import web
 from .config import settings
 from .db import DB
 from .git_sync import ensure_repo
+from .handlers import capture as capture_mod
 from .handlers import commands as cmd_router_mod
 from .handlers import listener as listener_mod
 from .handlers import private as private_mod
+from .handlers.menu import ADMIN_COMMANDS, COMMANDS
 from .orchestrator import Orchestrator
 from .scheduler import build_scheduler
 from .topic_manager import ensure_bot_topic
@@ -50,7 +55,7 @@ def _ensure_vault_initialised(vault: Path) -> None:
             shutil.copy2(src, dst)
 
 
-async def _run_health_server() -> None:
+async def _run_health_server(db: DB, bot: Bot) -> None:
     async def healthz(_: web.Request) -> web.Response:
         return web.Response(text="ok")
 
@@ -58,9 +63,14 @@ async def _run_health_server() -> None:
         """Сколько ходов агента идёт/ждёт в очереди — для перезапуска без обрыва
         (scripts/restart_when_idle.sh ждёт здесь 0)."""
         from .handlers.private import busy_count  # noqa: PLC0415
-        return web.Response(text=str(busy_count()))
+        frames = capture_mod.live.frames.working if capture_mod.live else 0
+        return web.Response(text=str(busy_count() + frames))
 
-    app = web.Application()
+    from .school.feed import MAX_BYTES
+    app = web.Application(client_max_size=MAX_BYTES + 1)
+    if settings.school_import_url:
+        from .school.transfer import upload_handler
+        app.router.add_post("/school/import", upload_handler(db, bot))
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/busy", busy)
     runner = web.AppRunner(app)
@@ -70,23 +80,6 @@ async def _run_health_server() -> None:
     log.info("healthz listening on :8080")
 
 
-PRIVATE_COMMANDS = [
-    ("help", "что я умею в личке"),
-    ("ws", "воркспейс (тема): /ws, /ws new <имя>, /ws list, /ws default, /ws share <чат>"),
-    ("ask", "вопрос к моему личному vault"),
-    ("note", "быстрая заметка без агента"),
-    ("list", "мои артефакты"),
-    ("show", "показать артефакт (№ / имя / путь)"),
-    ("share", "поделиться артефактом с чатом"),
-    ("projects", "мои проекты"),
-    ("search", "поиск по личному vault"),
-    ("say", "озвучить текст голосом"),
-    ("voice", "голосовые ответы: on / off / auto"),
-    ("imagine", "сгенерировать картинку"),
-    ("space", "состояние пространства и медиа-ИИ"),
-    ("del", "удалить артефакт"),
-    ("model", "LLM-модель (admin)"),
-]
 GROUP_COMMANDS = [
     ("ask", "спросить wiki команды"),
     ("triz", "ТРИЗ-разбор проблемы"),
@@ -101,11 +94,22 @@ GROUP_COMMANDS = [
 ]
 
 
+async def _late_buttons(make_request, bot: Bot, method):
+    """После обрыва связи Telegram уже не ждёт ответа на нажатие. Само действие выполнить нужно."""
+    try:
+        return await make_request(bot, method)
+    except TelegramBadRequest as exc:
+        if isinstance(method, AnswerCallbackQuery) and "query is too old" in str(exc):
+            log.info("late button press, the action still runs")
+            return True
+        raise
+
+
 async def _setup_bot_menu(bot: Bot) -> None:
     """Меню команд по скоупам (личка / группы) + проверка режима тем в личке."""
     try:
         await bot.set_my_commands(
-            [BotCommand(command=c, description=d[:256]) for c, d in PRIVATE_COMMANDS],
+            [BotCommand(command=c, description=d[:256]) for c, d in COMMANDS],
             scope=BotCommandScopeAllPrivateChats(),
         )
         await bot.set_my_commands(
@@ -114,6 +118,14 @@ async def _setup_bot_menu(bot: Bot) -> None:
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("set_my_commands failed: %s", exc)
+    for uid in settings.telegram_admins:
+        try:
+            await bot.set_my_commands(
+                [BotCommand(command=c, description=d[:256]) for c, d in COMMANDS + ADMIN_COMMANDS],
+                scope=BotCommandScopeChat(chat_id=uid),
+            )
+        except Exception as exc:  # noqa: BLE001 — админ ещё не писал боту
+            log.info("admin menu %s: %s", uid, exc)
     try:
         me = await bot.get_me()
         topics = getattr(me, "has_topics_enabled", None)
@@ -158,6 +170,7 @@ async def main() -> None:
         token=settings.telegram_bot_token,
         default=DefaultBotProperties(parse_mode=None),
     )
+    bot.session.middleware(_late_buttons)
     orch = Orchestrator(bot, db, wiki)
     await orch.restore_model()
     await _setup_bot_menu(bot)
@@ -186,7 +199,16 @@ async def main() -> None:
     scheduler = build_scheduler(db, orch)
     scheduler.start()
 
-    await _run_health_server()
+    await _run_health_server(db, bot)
+    from .handlers.admin_shared import is_private_allowed
+    from .handlers.capture import Live
+    from .storage import phone
+    from .storage.intake import Intake
+    intake = Intake(db)
+    capture_mod.live = Live(db, bot, intake)
+    intake.changed = capture_mod.live.changed
+    await intake.start()
+    phone_door = await phone.serve(db, intake, lambda uid: is_private_allowed(db, uid))
 
     log.info("starting polling for chat_id=%s", settings.telegram_chat_id)
     log.info("LLM: %s", orch.model_info())
@@ -203,6 +225,9 @@ async def main() -> None:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60)
     finally:
+        if phone_door:
+            await phone_door.cleanup()
+        await intake.aclose()
         scheduler.shutdown(wait=False)
         await orch.aclose()
         await bot.session.close()
