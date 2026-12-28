@@ -1,0 +1,80 @@
+#!/usr/bin/lua
+-- Only same-origin requests on this LAN, one fixed-size, signed bitmap at a time.
+local nx = require "nixio"
+local env = os.getenv
+local function read(path)
+    local f = io.open(path, 'rb')
+    if not f then return '' end
+    local v = f:read('*a')
+    f:close()
+    return v
+end
+local function write(path, data)
+    local f = assert(io.open(path, 'wb'))
+    assert(f:write(data))
+    assert(f:close())
+end
+local function respond(code)
+    io.write("Content-Type: text/plain\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",code)
+    os.exit(0)
+end
+local host = read('/etc/duckprint/host'):match('^(%d+%.%d+%.%d+%.%d+)')
+local ip = env('REMOTE_ADDR') or ''
+local net = (host or ''):match('^(%d+%.%d+%.%d+%.)')
+if not net or ip:sub(1,#net) ~= net or env('HTTP_HOST') ~= host..':8765' or
+   env('HTTP_ORIGIN') ~= 'http://'..host..':8765' or env('REQUEST_METHOD') ~= 'POST' or
+   env('CONTENT_TYPE') ~= 'application/octet-stream' or
+   tonumber(env('CONTENT_LENGTH')) ~= 90 + 663*39 then respond('rejected') end
+local input = io.read(90+663*39)
+if not input or #input ~= 90+663*39 then respond('rejected') end
+local mode = input:sub(65,68)
+if mode ~= 'DS1P' and mode ~= 'DS1T' then respond('rejected') end
+local dir = '/var/run/duckprint/'
+local lock = assert(nx.open(dir..'lock','w','600'))
+if not lock:lock('tlock') then respond('busy') end
+write(dir..'signature',input:sub(1,64))
+write(dir..'message',input:sub(65))
+local status = os.execute('cd /var/run/duckprint && /usr/bin/openssl pkeyutl -verify -rawin -pubin -inkey /etc/duckprint/label.pub -in message -sigfile signature >/dev/null 2>&1')
+os.remove(dir..'message')
+os.remove(dir..'signature')
+if status ~= 0 then respond('rejected') end
+local issued = tonumber(input:sub(69,78))
+local now = os.time()
+local uptime = tonumber(read('/proc/uptime'):match('^%d+'))
+if not issued or issued < now-3600 or issued > now+30 or issued < now-uptime then respond('expired') end
+local id = nx.bin.hexlify(input:sub(79,90))
+local seen = {}
+for ts,key in read(dir..'used'):gmatch('(%d+) (%x+)\n') do
+    if key == id then respond('used') end
+    if tonumber(ts) >= now-3600 then table.insert(seen,ts..' '..key..'\n') end
+end
+if #seen >= 500 then respond('busy') end
+-- Commit the nonce before opening the device. Any uncertain result needs a fresh button.
+table.insert(seen,issued..' '..id..'\n')
+write(dir..'new',table.concat(seen))
+assert(os.rename(dir..'new',dir..'used'))
+local job = {string.rep('\0',200), '\027@\027iz\206\010\029\000\151\002\000\000\000\000',
+             '\027iM\064\027iA\001\027iK\008\027id\035\000'}
+local pad = string.rep('\0',51)
+for i=91,#input,39 do
+    table.insert(job,'g\000\090'..input:sub(i,i+38)..pad)
+end
+table.insert(job,'\026')
+local bytes = table.concat(job)
+local f
+if mode == 'DS1T' then
+    -- A test signature never authorises any label data on the USB port.
+    f = io.popen('/etc/duckprint/usb check')
+else
+    write(dir..'job',bytes)
+    f = io.popen('/etc/duckprint/usb print')
+end
+local result = f:read('*l')
+f:close()
+os.remove(dir..'job')
+if mode == 'DS1T' and result == 'ready' then
+    write(dir..'check',bytes)
+    os.execute('sha256sum /var/run/duckprint/check > /var/run/duckprint/check.sha256')
+    os.remove(dir..'check')
+end
+respond(result or 'unknown')

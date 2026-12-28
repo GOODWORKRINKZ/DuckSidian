@@ -1,0 +1,29 @@
+:root {
+  --ink: #211e3c;
+  --muted: #625e76;
+  --paper: #f5f4fb;
+  --green: #5536bd;
+  --line: #dedbeb;
+  --mint: #e7e2fc;
+  --sun: #8deaf8;
+}
+.brand img { border-radius: 14px; }
+.hero { background: linear-gradient(125deg,#231a50,#443091); }
+.hero p { color: #e8e4ff; }
+.hero .splash {
+  background: center / cover no-repeat url(duck.webp);
+  width: 144px;
+  height: 144px;
+  border-radius: 36px;
+  box-shadow: 0 8px 24px #120d3e60, inset 0 0 0 1px #ffffff30;
+  margin: 4px auto 22px;
+}
+.hero .splash svg { display: none; }
+.id, nav .current, #preview { background: #ece9fa; }
+.cells, .cabinet { background: #393157; border-color: #393157; }
+.cells button, .shelf { background: #f7f6ff; border-color: #c9c4e6; }
+.shelf.filled { background: #c2f3f8; border-color: #70ccd9; }
+.cells button.filled { background: #ffda8c; border-color: #daaa51; }
+.tag:not(.far) { background: #d3f5fa; color: #15515b; }
+input, select { background: #faf9ff; border-color: #cdc9de; }
+:focus-visible { outline-color: #7855e4; }

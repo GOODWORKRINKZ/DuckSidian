@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# Standalone LAN listener. No changes to LuCI, WAN, DNS or the SSH configuration.
+START=98
+USE_PROCD=1
+
+start_service() {
+    local addr
+    addr="$(cat /etc/duckprint/host)"
+    [ -s /etc/duckprint/label.pub ] && [ -n "$addr" ] || return 1
+    [ -d /sys/module/usblp ] || modprobe usblp || return 1
+    mkdir -p /var/run/duckprint
+    chmod 700 /var/run/duckprint
+    procd_open_instance
+    procd_set_param command /usr/sbin/uhttpd -f -S -D -R -h /etc/duckprint/www \
+        -p "$addr:8765" -x /cgi-bin -n 2 -N 8 -t 25 -T 8 -k 2 -c /dev/null
+    procd_set_param respawn 3600 5 5
+    procd_close_instance
+}
+
+service_triggers() {
+    procd_add_interface_trigger "interface.*.up" "lan" /etc/init.d/duckprint restart
+}

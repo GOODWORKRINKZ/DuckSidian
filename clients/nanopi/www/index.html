@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Этикетка · DuckSidian</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:#101127;color:#f9f8ff;font:17px/1.45 system-ui,sans-serif}
+    main{max-width:510px;margin:auto;padding:clamp(32px,8vh,92px) 22px}
+    header{display:flex;align-items:center;gap:12px;font-weight:800;font-size:21px}
+    svg{width:44px;background:#725ade;border-radius:13px;padding:8px;fill:white}
+    h1{font-size:clamp(26px,6vw,35px);line-height:1.13;letter-spacing:-.6px;margin:32px 0 15px}
+    p{margin:8px 0;color:#cbcfec}
+    section{margin:26px 0 22px;border-radius:22px;background:#222541;padding:20px}
+    canvas{display:block;width:100%;height:auto;background:white;border-radius:4px;padding:8px}
+    [hidden]{display:none}
+    small{display:block;color:#bbc1e6;margin:17px 0 0;font-size:15px}
+    strong{color:#69f2ce;font-weight:650;font-size:14px;letter-spacing:.5px}
+    body[data-phase="error"] h1{color:#ffdc81}
+    body[data-phase="ok"] h1{color:#69f2ce}
+  </style>
+  <script defer src="label.js?v=2"></script>
+</head>
+<body>
+  <main>
+    <header><svg viewBox="0 0 16 13" aria-hidden="true"><path fill-rule="evenodd" d="M7 0H13V1H14V3H16V5H14V7H12V9H10V11H5V10H3V9H2V7H1V6H0V5H2V6H6V1H7ZM10 2V4H12V2ZM4 8V9H8V8ZM7 11H8V12H9V13H7ZM11 11H12V12H13V13H11Z"/></svg>DuckSidian</header>
+    <div aria-live="polite">
+      <h1 id="title">Проверяю макет…</h1>
+      <p id="note">Оставь окно открытым до ответа принтера.</p>
+    </div>
+    <section>
+      <strong>Brother QL‑570 &nbsp;·&nbsp; 29 × 62 мм</strong>
+      <p></p><canvas id="art" width="663" height="306" hidden></canvas>
+      <small>Локальная печать с телефона</small>
+    </section>
+    <noscript>Для печати включи JavaScript и открой этикетку в боте.</noscript>
+  </main>
+</body>
+</html>
