@@ -22,8 +22,10 @@ from aiohttp import web
 from .config import settings
 from .db import DB
 from .git_sync import ensure_repo
+from .igorek import serve as serve_igorek
 from .handlers import capture as capture_mod
 from .handlers import commands as cmd_router_mod
+from .handlers.igorek import Panel as IgorekPanel
 from .handlers import listener as listener_mod
 from .handlers import private as private_mod
 from .handlers.menu import ADMIN_COMMANDS, COMMANDS
@@ -192,6 +194,8 @@ async def main() -> None:
 
     # Личный режим (DM) — первым: его фильтр F.chat.type == "private" отсекает
     # приватные сообщения до chat_guard группового роутера.
+    igorek = IgorekPanel(db, bot)
+    dp.include_router(igorek.router())
     dp.include_router(private_mod.setup(db, orch, bot))
     dp.include_router(cmd_router_mod.setup(db, wiki, orch))
     dp.include_router(listener_mod.setup(db, orch, bot))
@@ -209,6 +213,7 @@ async def main() -> None:
     intake.changed = capture_mod.live.changed
     await intake.start()
     phone_door = await phone.serve(db, intake, lambda uid: is_private_allowed(db, uid))
+    igorek_door = await serve_igorek(igorek.hub, settings.igorek_port)
 
     log.info("starting polling for chat_id=%s", settings.telegram_chat_id)
     log.info("LLM: %s", orch.model_info())
@@ -225,6 +230,8 @@ async def main() -> None:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60)
     finally:
+        if igorek_door:
+            await igorek_door.cleanup()
         if phone_door:
             await phone_door.cleanup()
         await intake.aclose()

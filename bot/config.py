@@ -135,6 +135,8 @@ class Settings(BaseSettings):
     telegram_bot_token: str
     stock_webapp_url: str = ""
     school_import_url: str = ""
+    igorek_port: int = Field(default=0, ge=0, le=65535)  # отдельный сервер на loopback; 0 — выключен
+    igorek_targets: str = "voice,chat"  # разрешаются также устройством и владельцем; общие экраны выключены
 
     @field_validator("school_import_url")
     @classmethod

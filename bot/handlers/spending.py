@@ -116,8 +116,9 @@ async def screen(db: DB, space: PersonalSpace, rel: str, year: int, month: int):
                                  callback_data=f"ex:{token}:{day:%Y-%m}")
             for day in (before, after) if any((row.day.year, row.day.month) == (day.year, day.month) for row in rows)]
     voice = [InlineKeyboardButton(text="🎙 Разбор голосом", callback_data=f"ex:{token}:{year}-{month:02d}:v")]
+    share = [InlineKeyboardButton(text="🔊 Поделиться с Игорьком", callback_data=f"ig:e:{token}:{year}-{month:02d}")] if settings.igorek_port else []
     return image, f"📊 {title} · {data.title} · {expenses.money(data.total)}", InlineKeyboardMarkup(
-        inline_keyboard=[row for row in (turn, voice) if row])
+        inline_keyboard=[row for row in (turn, voice, share) if row])
 
 
 async def show(msg: Message, db: DB, space: PersonalSpace, rel: str, year: int, month: int, replace: bool = False) -> bool:

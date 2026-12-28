@@ -22,6 +22,7 @@ COMMANDS = [
     ("capture", "📷 Приложение для съёмки вещей"),
     *([("map", "🗺 Карта полок")] if settings.stock_webapp_url else []),
     ("school", "🎒 Школа: что завтра, задания, оценки"),
+    *([("igorek", "🔊 Мой Игорёк: подключение и разрешения")] if settings.igorek_port else []),
     ("note", "📝 Быстрая заметка"),
     ("search", "🔎 Найти в моих записях"),
     ("ws", "📌 Темы-проекты"),
@@ -47,7 +48,13 @@ def _inline(rows) -> InlineKeyboardMarkup:
 
 
 def more() -> tuple[str, InlineKeyboardMarkup]:
-    return "⚙️ <b>Ещё</b>", _inline([[(BTN_PROJ, "projects"), (BTN_SPACE, "space")], [(BTN_VOICE, "voice"), ("❔ Помощь", "help")]])
+    last = [("❔ Помощь", "help")]
+    if settings.igorek_port:
+        last.insert(0, ("🔊 Мой Игорёк", "igorek"))
+    return "⚙️ <b>Ещё</b>", _inline([
+        [(BTN_PROJ, "projects"), (BTN_SPACE, "space")],
+        [(BTN_VOICE, "voice"), *last],
+    ])
 
 
 INTRO = ("<b>DuckSidian</b>\n\nПиши или говори голосом, команды знать не нужно:\n"

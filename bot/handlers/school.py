@@ -77,6 +77,10 @@ def _keyboard(book: Book, child: int, rows) -> InlineKeyboardMarkup:
     ])
 
 
+def _share(book: Book, child: int, period: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text="🔊 Поделиться с Игорьком", callback_data=f"ig:s:{book.bid}:{child}:{period}")
+
+
 def _pages(rows):
     """rows — пары (дата, строка). Дата стоит один раз и повторяется в начале новой страницы."""
     pages, shown = [""], ""
@@ -181,7 +185,11 @@ async def _view(book: Book, action: str, selected: int = 0, page: int = 0):
         else:
             text = "Загрузи школьные дневники детей.\n\n" + STEPS
             rows += [[ANDROID, CHROME], [("Войти на Госуслугах ↗", FEED), ("⚙️ Ещё", "more")]]
-    return title + "\n\n" + text, _keyboard(book, child, rows)
+    kb = _keyboard(book, child, rows)
+    if settings.igorek_port and current and action in ("home", "choose", "mark", "subjects"):
+        period = "all" if action in ("mark", "subjects") else "week"
+        kb.inline_keyboard.append([_share(book, child, period)])
+    return title + "\n\n" + text, kb
 
 
 async def _read_file(bot, file_id: str) -> tuple[Feed, str]:
@@ -344,8 +352,9 @@ async def callback(cb: CallbackQuery, db: DB):
                              parse_mode="HTML", disable_web_page_preview=True)
         elif action == "chart":
             png = await asyncio.to_thread(reports.chart, entries)
+            kb = InlineKeyboardMarkup(inline_keyboard=[[_share(book, int(child), "all")]]) if settings.igorek_port else None
             await msg.answer_photo(BufferedInputFile(png, filename="grades.png"),
-                                   caption="Среднее без весов · только загруженные пятибалльные оценки")
+                                   caption="Среднее без весов · только загруженные пятибалльные оценки", reply_markup=kb)
         elif action == "csv":
             await msg.answer_document(BufferedInputFile(reports.export_csv(entries), filename="school.csv"))
         elif msg.text != text or msg.reply_markup != kb:

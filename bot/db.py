@@ -131,6 +131,14 @@ CREATE TABLE IF NOT EXISTS stock_preferences (
     PRIMARY KEY (sid, user_id)
 );
 
+-- One private speaker per account. No pairing codes, reports or plaintext keys on disk.
+CREATE TABLE IF NOT EXISTS igorek_links (
+    user_id INTEGER PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    targets TEXT NOT NULL,
+    enabled TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS capture_devices (
     digest TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
