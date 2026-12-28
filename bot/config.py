@@ -53,6 +53,7 @@ class LLMProvider(BaseModel):
     extra_payload_prefixes: list[str] = Field(default_factory=list)
     # Есть ли endpoint баланса (/user/balance есть только у DeepSeek).
     has_balance_api: bool = False
+    billing_url: str = ""         # где пополнить счёт: ссылка уходит админу, когда деньги кончились
 
 
 # Реестр вендоров. Все — OpenAI-compatible chat/completions с tool-calling.
@@ -65,6 +66,7 @@ LLM_PROVIDERS: dict[str, LLMProvider] = {
         models=["deepseek-v4-flash", "deepseek-chat", "deepseek-reasoner"],
         price_in=0.07, price_out=0.28, price_cached=0.014,
         supports_thinking_flag=True, has_balance_api=True,
+        billing_url="https://platform.deepseek.com/top_up",
     ),
     "minimax": LLMProvider(
         key="minimax", title="MiniMax",
@@ -85,6 +87,9 @@ LLM_PROVIDERS: dict[str, LLMProvider] = {
                 "qwen3.6-flash", "deepseek-v4.1-flash", "deepseek-v4-pro",
                 "deepseek-v4-flash-0731", "glm-5.3", "glm-5.2", "auto"],
         price_in=0.40, price_out=1.20, price_cached=0.10,
+        # Как у самого DeepSeek: без рассуждений ход агента в разы короче, ответы те же.
+        extra_payload={"enable_thinking": False},
+        extra_payload_prefixes=["deepseek-v4.1-flash", "deepseek-v4-flash"],
     ),
     "openai": LLMProvider(
         key="openai", title="OpenAI",
@@ -115,6 +120,13 @@ LLM_PROVIDERS: dict[str, LLMProvider] = {
         default_model="",
     ),
 }
+
+# Кто отвечает, пока выбранный вендор отказывает (кончились деньги или квота): по порядку, у кого есть ключ.
+# Замер 28.12 на журнале трат: deepseek-v4.1-flash по подписке Qwen — 14 с на ход, qwen3.7-plus — 34 с.
+# MiniMax последний: считает верно, но на длинном запросе может молчать несколько минут.
+LLM_SPARES: tuple[tuple[str, str | None], ...] = (
+    ("qwen", "deepseek-v4.1-flash"), ("deepseek", None), ("openai", None), ("openrouter", None), ("minimax", None),
+)
 
 
 class Settings(BaseSettings):

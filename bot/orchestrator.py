@@ -44,7 +44,7 @@ from .agent.loop import MEDIA_TOOLS, UNCONFIRMED_MEDIA_NOTE
 from .agent.tools import PERSONAL_WRITE_TOOLS, ToolExecutor, personal_tool_schemas
 from .agent.wikitools import INSTRUCTION_CAP, instruction_body, sections
 from .skills import catalog, load_skills
-from .config import ChatConfig, settings
+from .config import ChatConfig, LLMProvider, settings
 from .db import DB
 from .git_sync import commit_and_push
 from .media_refs import find_images_marker, find_tail_marker, pdf_delivery_check, strip_images_block
@@ -201,6 +201,7 @@ class Orchestrator:
         self.db = db
         self.wiki = wiki  # глобальный wiki (для /ask, /search, /lint, /summary)
         self.client = LLMClient()
+        self.client.on_refusal = self.tell_refusal
         self._waiters: dict[int, asyncio.Future[str]] = {}
         # Открытый вопрос ask_choice в личке: (chat_id, thread_id) → qid. Пока он есть,
         # обычное текстовое сообщение в этой теме — ответ на вопрос, а не новый запрос.
@@ -378,6 +379,21 @@ class Orchestrator:
 
     def model_info(self) -> str:
         return self.client.describe()
+
+    async def tell_refusal(self, vendor: LLMProvider, reason: str) -> None:
+        """Раз в день говорит админам, что вместо выбранной модели отвечает запасная."""
+        today = datetime.now(timezone.utc).date().isoformat()
+        if await self.db.get_state(f"llm_refused_{vendor.key}", "") == today:
+            return
+        await self.db.set_state(f"llm_refused_{vendor.key}", today)
+        text = (f"⚠️ {vendor.title}: {reason}. Бот работает дальше, пока отвечает {self.client.model}.\n"
+                + (f"Пополнить: {vendor.billing_url}\n" if vendor.billing_url else "")
+                + "Когда заработает, вернусь сам. Выбрать модель вручную: /model")
+        for admin in settings.telegram_admins:
+            try:
+                await self.bot.send_message(admin, text, disable_web_page_preview=True)
+            except Exception as exc:  # noqa: BLE001
+                log.info("refusal notice: can't notify admin %s: %s", admin, exc)
 
     def _record_run(self, op: str, run: Any) -> None:
         """Сохранить статистику токенов одного запуска агента."""

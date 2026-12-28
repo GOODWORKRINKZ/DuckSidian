@@ -39,7 +39,7 @@ from aiogram.types import (
     Message,
 )
 
-from ..agent.deepseek import ModerationRejected
+from ..agent.deepseek import ModelsRefused, ModerationRejected
 from ..agent.wikitools import instruction_body, instruction_overflow_note, replace_section, sections
 from ..config import settings
 from ..db import DB
@@ -3282,7 +3282,7 @@ def setup(db: DB, orch: Orchestrator, bot: Bot) -> Router:
             except Exception as exc:  # noqa: BLE001
                 log.exception("personal_turn failed")
                 await _react(bot, msg, REACT_ERROR)
-                if isinstance(exc, ModerationRejected):
+                if isinstance(exc, (ModerationRejected, ModelsRefused)):
                     await msg.reply(f"⚠️ Не получилось: {exc}")
                 else:
                     await msg.reply(f"⚠️ Ошибка агента: {type(exc).__name__}. Попробуй ещё раз.")

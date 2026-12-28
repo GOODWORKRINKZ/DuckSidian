@@ -10,11 +10,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+import time
+from typing import Any, Awaitable, Callable
 
 import httpx
 
-from ..config import LLM_PROVIDERS, LLMProvider, settings
+from ..config import LLM_PROVIDERS, LLM_SPARES, LLMProvider, settings
 
 log = logging.getLogger(__name__)
 tokens_log = logging.getLogger("bot.tokens")
@@ -44,6 +45,23 @@ _MODERATION_MARKERS = ("data_inspection_failed", "inappropriate content",
 
 class ModerationRejected(RuntimeError):
     """Провайдер отказался обрабатывать запрос из-за модерации содержимого."""
+
+
+# Отказы, которые повтором не лечатся. Так бот уже замолкал для всех: 22.11 кончилась
+# месячная квота Qwen, 28.12 — деньги на счёте DeepSeek.
+_REFUSALS = {401: "не принимает ключ", 402: "кончились деньги на счёте", 403: "не пускает к модели",
+             404: "нет такой модели", 429: "исчерпана квота"}
+BACK_AFTER = 600        # через столько секунд новый ход снова пробует выбранную модель
+
+
+class ModelsRefused(RuntimeError):
+    """Отказали и выбранный вендор, и все запасные."""
+
+
+def _refusal(response: httpx.Response) -> str:
+    """Почему вендор не ответит и на повтор; пусто — дело в самом запросе."""
+    code = response.status_code
+    return _REFUSALS.get(code) or (f"сервер не отвечает ({code})" if code >= 500 else "")
 
 
 def is_moderation_error(exc: BaseException) -> bool:
@@ -87,6 +105,9 @@ class LLMClient:
         self.api_key: str = ""
         self.base_url: str = ""
         self.model: str = ""
+        self._chosen: tuple[str, str] | None = None     # выбор человека, пока отвечает запасная
+        self._spare_since = 0.0
+        self.on_refusal: Callable[[LLMProvider, str], Awaitable[None]] | None = None
         self._configure(provider_key, model, api_key=api_key, base_url=base_url)
         # connect — быстрый (ловим DNS/network), read — долгий
         # (модели иногда думают >2 минут на tool-calling).
@@ -146,10 +167,12 @@ class LLMClient:
         if not url:
             raise ValueError(f"для провайдера {pkey} нужен LLM_BASE_URL")
         self._configure(pkey, model)
+        self._chosen = None
         return self.describe()
 
     def describe(self) -> str:
-        return f"{self.provider.title} · {self.model} · {self.base_url}"
+        spare = f" · запасная, пока не отвечает {LLM_PROVIDERS[self._chosen[0]].title}" if self._chosen else ""
+        return f"{self.provider.title} · {self.model} · {self.base_url}{spare}"
 
     def cost_usd(self, prompt: int, completion: int, cached: int = 0) -> float:
         """Оценка расхода по ценам провайдера ($/1M токенов)."""
@@ -164,10 +187,11 @@ class LLMClient:
         await self._client.aclose()
 
     async def fetch_balance(self) -> dict:
-        """Запросить баланс аккаунта (есть только у DeepSeek)."""
-        if not self.provider.has_balance_api:
+        """Баланс вендора, который его отдаёт (DeepSeek), даже когда отвечает другая модель."""
+        vendor = next((p for p in LLM_PROVIDERS.values() if p.has_balance_api and settings.provider_api_key(p)), None)
+        if not vendor:
             return {"error": f"{self.provider.title} не отдаёт баланс через API"}
-        root = self.base_url
+        _, key, root, _ = settings.resolve_llm(vendor.key)
         if root.endswith("/v1"):
             root = root[: -len("/v1")]
         url = f"{root}/user/balance"
@@ -175,7 +199,7 @@ class LLMClient:
             resp = await self._client.get(
                 url,
                 headers={
-                    "Authorization": f"Bearer {self.api_key}",
+                    "Authorization": f"Bearer {key}",
                     "Accept": "application/json",
                 },
             )
@@ -230,6 +254,26 @@ class LLMClient:
             log.warning("Ollama moondream failed: %s", exc)
             return f"(vision unavailable: {exc})"
 
+    def _move(self, provider_key: str, model: str | None, messages: list[dict[str, Any]]) -> None:
+        self._configure(provider_key, model)
+        for message in messages:
+            message.pop("reasoning_content", None)      # чужие рассуждения другой вендор может не принять
+
+    async def _use_spare(self, used: LLMProvider, response: httpx.Response, refused: dict[str, str],
+                         messages: list[dict[str, Any]]) -> bool:
+        """Перейти на следующую запасную модель. False — больше некуда."""
+        spare = next(((key, model) for key, model in LLM_SPARES
+                      if key not in refused and settings.provider_api_key(LLM_PROVIDERS[key])), None)
+        if not spare:
+            return False
+        self._chosen = self._chosen or (self.provider.key, self.model)
+        self._spare_since = time.monotonic()
+        self._move(*spare, messages)
+        log.warning("LLM %s refused (HTTP %d), answering with %s", used.key, response.status_code, self.model)
+        if self.on_refusal:
+            await self.on_refusal(used, _refusal(response))
+        return True
+
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -238,6 +282,27 @@ class LLMClient:
         temperature: float = 0.2,
         thinking: bool | None = None,
     ) -> dict:
+        """Ответ модели. Если вендор отказал (деньги, квота, ключ, сервер), отвечает запасная."""
+        if self._chosen and messages[-1].get("role") != "tool" and time.monotonic() - self._spare_since > BACK_AFTER:
+            chosen, self._chosen = self._chosen, None
+            self._move(*chosen, messages)               # новый ход: счёт могли уже пополнить
+        refused: dict[str, str] = {}
+        while True:
+            used = self.provider
+            try:
+                return await self._request(messages, tools, tool_choice, temperature, thinking)
+            except httpx.HTTPStatusError as exc:
+                reason = _refusal(exc.response)
+                if not reason:
+                    raise
+                refused[used.key] = f"{used.title}: {reason}"
+                # Пока ждали ответа, на запасную мог перейти соседний ход: тогда просто повторяем.
+                if self.provider.key in refused and not await self._use_spare(used, exc.response, refused, messages):
+                    raise ModelsRefused("сейчас не отвечает ни одна модель. " + "; ".join(refused.values())
+                                        + ". Напиши ещё раз позже.") from exc
+
+    async def _request(self, messages: list[dict[str, Any]], tools: list[dict] | None, tool_choice: str | dict,
+                       temperature: float, thinking: bool | None) -> dict:
         """thinking=False — попросить модель не рассуждать (короткие служебные запросы:
         пересказ для озвучки и т.п.). Qwen/DashScope думает по умолчанию: пересказ в одну
         фразу занимал ~30 с и ~1700 токенов рассуждений; с enable_thinking=false — ~3 с.
